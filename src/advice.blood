@@ -1,0 +1,107 @@
+namespace netpulse
+
+pub fn steady_background(history: Window, cause: Cause) -> bool {
+    if cause != .None && cause != .Filtered { return false }
+    for i in 25..30u64 {
+        match history.points[i] {
+            .Reply(_) => {}
+            _ => return false
+        }
+    }
+    return true
+}
+
+@derive(Copy, Eq)
+pub enum Cause {
+    None, Connection, Local, NoRoute, Denied, Secure, Server, Filtered, Gateway, Beyond,
+    Unclear, Slow, Unstable, ProbeError, DirectOnly, GameSilent, Recovered
+}
+
+@derive(Copy)
+pub struct Evidence {
+    pub local: bool = false
+    pub route_error: u32 = 0
+    pub failed_web: Sample = .Pending
+    pub https: bool = false
+    pub status: u32 = 0
+    pub method: Method = .Auto
+    pub recovered: bool = false
+}
+
+priv fn intermittent(history: Window) -> bool {
+    let replies: u32 = 0
+    let misses: u32 = 0
+    for i in 25..30u64 {
+        match history.points[i] {
+            .Reply(_) => replies += 1
+            .Timeout => misses += 1
+            _ => {}
+        }
+    }
+    replies >= 2 && misses >= 2
+}
+
+priv fn sustained_delay(history: Window, https: bool) -> bool {
+    let threshold = if https { 1500u32 } else { 250u32 }
+    for i in 27..30u64 {
+        match history.points[i] {
+            .Reply(ms) => {
+                if ms < threshold { return false }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+// The two windows contain only completed cycles on the current route.
+// Match the latest gateway reading instead of borrowing an older reply.
+pub fn diagnose(history: Window, gateway: Window, info: Evidence) -> Cause {
+    let last = history.points[29]
+    if last == .Pending { return .None }
+    if last is .Reply(_) {
+        if info.local { return .None }
+        if info.https && (info.status == 429 || (info.status >= 500 && info.status <= 599)) {
+            return .Server
+        }
+        if info.recovered { return .Recovered }
+        if sustained_delay(history, info.https) { return .Slow }
+        if intermittent(history) { return .Unstable }
+        if info.https && info.method == .Auto { return .Filtered }
+        return .None
+    }
+
+    if info.local { return .Local }
+    if info.route_error == 1231 || info.route_error == 1168 { return .NoRoute }
+    if last == .Error(12175) || info.failed_web == .Error(12175) { return .Secure }
+    if last == .Error(5) || info.failed_web == .Error(5) { return .Denied }
+    if connection_error(last) || connection_error(info.failed_web) {
+        return match gateway.points[29] {
+            .Reply(_) => .Beyond
+            .Timeout => .Gateway
+            _ => .Connection
+        }
+    }
+    if last is .Error(_) { return .ProbeError }
+    if info.failed_web is .Error(_) { return .ProbeError }
+    if info.method == .IcmpOnly { return .DirectOnly }
+    if history.points[28] == .Timeout && history.points[27] == .Timeout {
+        return match gateway.points[29] {
+            .Reply(_) => .Beyond
+            .Timeout => .Gateway
+            _ => .Unclear
+        }
+    }
+    if intermittent(history) { return .Unstable }
+    .None
+}
+
+
+priv fn connection_error(sample: Sample) -> bool {
+    sample == .Error(12029) || sample == .Error(12030)
+}
+
+// Extra local checks only after an external failure, never during a normal fallback.
+pub fn check_hop(paired: bool, method: Method, previous: Sample, web: Sample) -> bool {
+    paired || (method == .Auto && (previous == .Timeout || connection_error(previous) || connection_error(web)))
+}

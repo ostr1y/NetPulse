@@ -1,0 +1,13 @@
+Package {
+    name: "netpulse"
+    entry: "netpulse.main"
+    toolchain: "0.0.25"
+    caps: []
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["np_caption", "np_rate_cancel", "np_favorites", "np_hud", "np_clock", "np_game_begin", "np_game_poll", "np_release_start", "np_release_poll", "np_calendar", "np_rate_start", "np_rate_poll", "np_settings", "np_startup", "np_radio_begin", "np_radio_poll", "np_apps_free", "np_apps_start", "np_apps_poll", "np_apps_read", "np_adapter", "np_dns_begin", "np_dns_result", "np_head_start", "np_head_poll", "np_save_result", "np_save_csv", "np_tray_hidden", "np_tray_sync", "np_tray_notify", "GetTickCount64", "GetBestRoute", "IcmpCreateFile", "IcmpSendEcho2", "CreateEventW", "WaitForSingleObject", "CloseHandle", "LocalAlloc", "LocalFree", "IcmpParseReplies", "RtlMoveMemory", "IcmpCloseHandle", "GetLastError"]
+        windows: Link { c_sources: ["src/apps_win.c", "src/network_win.c", "src/tray_win.c", "src/https_win.c"], libs: ["gdi32", "ole32", "uuid", "advapi32", "runtimeobject", "wlanapi", "rasapi32", "dnsapi", "comdlg32", "winhttp", "comctl32", "shell32", "user32", "iphlpapi", "kernel32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    } }
+}

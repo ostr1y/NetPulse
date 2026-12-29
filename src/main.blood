@@ -1,0 +1,2250 @@
+namespace netpulse
+
+priv enum Msg { SelectRow(u64), SortApps, RouteDetails, Inspect(u64), Star(u32), StarList, UseStar(u64), Browse(u32), Mini, Compare, Baseline, Forget, Provider, SaveText, Catalog(u32), SearchGame(str), PickGame(u32), GameRegion(bool), GameLookup, EditGroup, Updates, RefreshVersion, ReleasePoll, Second(str), Third(str), Extra(u64, bool), ExtraPoll(u64, bool), Period(i32), Erase, Speed, RateMode(bool), Measure(bool), RateStop, RateAgain(u64), RatePoll, Preferences, Startup, Recovery, Help, Games, GameEdit(str), GameStart, Programs, AppsPoll, AppsView(bool), AppsAuto, AppsTimer(u64), AppsBack, AppsNext, Dashboard, Connection, RadioPoll, Resolve, ResolvePoll, Review(Cause), Details, Settings, Log, Events, Expand, Older, Newer, Toggle, Tick(u64), External(u64), Poll(u64), Web(u64), WebPoll(u64), Protocol(Method), Clear, ExportCsv, SavePoll, Language, Theme, Alerts, Target(u32) }
+
+priv struct State {
+    stars: Favorites = Favorites {}
+    star_error: bool = false
+    catalog_page: u32 = 0
+    mini: i32 = 0
+    baseline: Snapshot = Snapshot {}
+    wait_second: bool = false
+    measured: Adapter = Adapter {}
+    last_time: u64 = 0
+    text_save: i32 = 0
+    totals: Totals = Totals {}
+    period: i32 = 1
+    archive_error: bool = false
+    confirm: bool = false
+    rate: Rate = Rate {}
+    measuring: bool = false
+    repeating: bool = false
+    show_route: bool = false
+    selected_row: u64 = 0
+    sort_column: u32 = 0
+    hovered_sample: u64 = 30
+    continuous: bool = false
+    speeds: [Rate; 16] = [Rate {}; 16]
+    cancelling: bool = false
+    rate_id: u64 = 0
+    rounds: u64 = 0
+    remaining: u64 = 0
+    releases: ReleaseInfo = ReleaseInfo {}
+    checking: bool = false
+    search: str = ""
+    slot: u32 = 1
+    us: bool = false
+    lookup_id: u32 = 0
+    game_error: bool = false
+    active_first: u32 = 0
+    active_second: u32 = 0
+    active_third: u32 = 0
+    first_name: u32 = 0
+    second_name: u32 = 0
+    third_name: u32 = 0
+    editing_group: bool = false
+    second: str = ""
+    third: str = ""
+    primary: Peer = Peer {}
+    backup: Peer = Peer {}
+    another: Peer = Peer {}
+    game: u32 = 0
+    address: str = ""
+    invalid: bool = false
+    usage: bool = false
+    live_apps: bool = false
+    app_timer: u64 = 0
+    apps: Activity = Activity {}
+    cause: Cause = .None
+    review: Cause = .None
+    method: Method = .Auto
+    choice: Selection = Selection {}
+    web_busy: bool = false
+    http_status: u32 = 0
+    fallback: Sample = .Pending
+    failed_web: Sample = .Pending
+    poll_step: u32 = 0
+    flight: Flight = Flight {}
+    history: Window = Window {}
+    alerts: bool = true
+    recovery: bool = true
+    startup: i32 = 0
+    pref_error: bool = false
+    saved_target: i32 = 0
+    tray_ready: bool = false
+    notify_failed: bool = false
+    running: bool = false
+    local: bool = false
+    paired: bool = false
+    sampling_hop: bool = false
+    hop: u32 = 0
+    path: PathKey = PathKey {}
+    direct: bool = false
+    route_error: u32 = 0
+    staged: Sample = .Pending
+    gateway: Window = Window {}
+    journal: Journal = Journal {}
+    origin: u64 = 0
+    last_event: u64 = 0
+    link: PathKey = PathKey {}
+    radio: Radio = Radio {}
+    radio_busy: bool = false
+    split: bool = false
+    adapter: Adapter = Adapter {}
+    lookup: Lookup = Lookup {}
+    resolving: bool = false
+    resolved: bool = false
+    saved: i32 = 0
+    offset: u64 = 0
+    expanded: bool = false
+    page: u32 = 0
+    light: bool = true
+    en: bool = false
+    generation: u64 = 0
+}
+
+priv fn preferences(s: State) -> i32 {
+    let theme = if s.light { 0i32 } else { 1i32 }
+    let lang = if s.en { 2i32 } else { 0i32 }
+    let lost = if s.alerts { 0i32 } else { 4i32 }
+    let restored = if s.recovery { 0i32 } else { 8i32 }
+    let method = if s.method == .Auto { 0i32 } else if s.method == .Https { 16i32 } else { 32i32 }
+    theme + lang + lost + restored + method + s.saved_target * 48
+}
+
+priv fn restore_settings(mut s: State, value: i32) {
+    if value < 0 || value >= 144 {
+        s.pref_error = true
+        return
+    }
+    s.light = value % 2 == 0
+    s.en = value / 2 % 2 != 0
+    s.alerts = value / 4 % 2 == 0
+    s.recovery = value / 8 % 2 == 0
+    s.method = if value / 16 % 3 == 1 { .Https } else if value / 16 % 3 == 2 { .IcmpOnly } else { .Auto }
+    s.saved_target = value / 48
+    s.local = s.saved_target == 1
+    s.paired = s.saved_target == 2
+}
+
+priv fn destination(s: State) -> u32 {
+    if s.game != 0 { return s.game }
+    if s.local { 0x0100007fu32 } else { 0x01010101u32 }
+}
+
+priv fn mode(s: State) -> Method {
+    if s.game != 0 { .IcmpOnly } else { s.method }
+}
+
+priv fn sync_tray(mut s: State) needs { Tray } {
+    s.tray_ready = sync_icon(s.running, s.journal.episodes.active, s.en)
+}
+
+priv fn reset_history(mut s: State) needs { Icmp, Tray } {
+    s.cause = .None
+    s.review = .None
+    if s.page == 5 { s.page = 2 }
+    s.choice = Selection { https: !s.local && mode(s) == .Https }
+    s.http_status = 0
+    s.fallback = .Pending
+    s.failed_web = .Pending
+    s.history = Window {}
+    s.gateway = Window {}
+    s.saved = 0
+    s.journal = Journal {}
+    s.primary = Peer { ip: s.game }
+    let backup = s.backup.ip
+    let another = s.another.ip
+    s.backup = Peer { ip: backup }
+    s.another = Peer { ip: another }
+    s.wait_second = false
+    s.measured = Adapter {}
+    s.last_time = 0
+    s.origin = Icmp.ticks()
+    s.last_event = s.origin
+    s.offset = 0
+    s.staged = .Pending
+    s.hop = 0
+    s.path = PathKey {}
+    s.direct = false
+    s.route_error = 0
+    s.notify_failed = false
+    sync_tray(mut s)
+}
+
+priv fn changed_during_probe(s: State) -> bool needs { Icmp } {
+    if s.local { return false }
+    let row = Route {}
+    let code = Icmp.route(destination(s), 0, mut row)
+    path_key(row, code) != s.path
+}
+
+priv fn finish_extra(mut s: State, id: u64, third: bool, result: Sample, mut cmds: ui.Cmds<Msg>) needs { Tray } {
+    if result == .Pending {
+        let step = s.poll_step
+        if step < 3 { s.poll_step += 1 }
+        cmds.after(poll_delay(step), .ExtraPoll(id, third))
+    } else if s.running {
+        if id != s.generation {
+            cmds.send(.Tick(s.generation))
+        } else {
+            if third { observe_peer(mut s.another, result) }
+            else { observe_peer(mut s.backup, result) }
+            if !third && s.another.ip != 0 { cmds.send(.Extra(id, true)) }
+            else {
+                let quiet = Tray.hidden() != 0 && steady_background(s.history, s.cause)
+                cmds.after(if quiet { std.time.millis(5000) } else { std.time.millis(2000) }, .Tick(id))
+            }
+        }
+    }
+}
+
+priv fn advance(mut s: State, id: u64, result: Sample, mut cmds: ui.Cmds<Msg>) needs { Icmp, Tray } {
+    if result is .Pending {
+        let step = s.poll_step
+        if step < 3 { s.poll_step += 1 }
+        cmds.after(poll_delay(step), .Poll(id))
+    } else if s.running {
+        if id != s.generation {
+            cmds.send(.Tick(s.generation))
+        } else if s.sampling_hop {
+            s.staged = result
+            cmds.send(.External(id))
+        } else if !s.choice.https && s.fallback == .Pending && try_https(mode(s), s.local, result) {
+            s.fallback = result
+            cmds.send(.Web(id))
+        } else {
+            // A missing gateway sample must displace the previous answer.
+            record(mut s.gateway, s.staged)
+            record(mut s.history, result)
+            let at = (Icmp.ticks() - s.origin) / 1000
+            let prior = s.journal.episodes.active
+            append_probe(mut s.journal, at, result, s.staged, s.choice.https)
+            if !s.local && s.game == 0 {
+                s.last_time = Tray.clock()
+                let data = Totals {}
+                match result {
+                    .Reply(_) => data.replies = 1
+                    .Timeout => data.misses = 1
+                    .Error(_) => data.errors = 1
+                    .Pending => {}
+                }
+                if Tray.calendar(0, mut data) == 0 { s.archive_error = true }
+                if s.page == 11 { cmds.send(.Period(s.period)) }
+            }
+            let evidence = Evidence {
+                local: s.local
+                route_error: s.route_error
+                failed_web: s.failed_web
+                https: s.choice.https
+                status: s.http_status
+                method: mode(s)
+                recovered: s.journal.episodes.recovered
+            }
+            s.cause = diagnose(s.history, s.gateway, evidence)
+            let recorded = if s.game != 0 && s.cause == .DirectOnly { Cause.GameSilent } else { s.cause }
+            save_cause(mut s.journal, recorded)
+            let current = s.journal.episodes.active
+            if prior != current {
+                sync_tray(mut s)
+                let event = transition(prior, current, if current { s.alerts } else { s.recovery })
+                s.notify_failed = !send_notice(event, s.local, s.en)
+            }
+            if s.offset > 0 && s.offset < 114 { s.offset += 1 }
+            let quiet = Tray.hidden() != 0 && steady_background(s.history, s.cause)
+            let delay = if quiet { std.time.millis(5000) } else { std.time.millis(2000) }
+            if s.game != 0 { observe_peer(mut s.primary, result) }
+            if s.game != 0 && (s.backup.ip != 0 || s.another.ip != 0) {
+                cmds.send(.Extra(id, s.backup.ip == 0))
+            } else { cmds.after(delay, .Tick(id)) }
+        }
+    }
+}
+
+priv fn finish_icmp(mut s: State, id: u64, result: Sample, mut cmds: ui.Cmds<Msg>) needs { Icmp, Tray } {
+    if s.running && id == s.generation && result != .Pending {
+        if changed_during_probe(s) {
+            s.choice.retry_at = 0
+            cmds.after(std.time.millis(250), .Tick(id))
+            return
+        }
+        if !s.sampling_hop {
+            if s.choice.checking {
+                if !accept_recheck(mut s.choice, result, Icmp.ticks()) {
+                    cmds.send(.Web(id))
+                    return
+                }
+                s.history = Window {}
+                s.http_status = 0
+            }
+            if result is .Reply(_) { s.failed_web = .Pending }
+        }
+    }
+    advance(mut s, id, result, mut cmds)
+}
+
+priv fn finish_web(mut s: State, id: u64, data: HeadResult, mut cmds: ui.Cmds<Msg>) needs { Icmp, Tray } {
+    s.web_busy = false
+    if !s.running { return }
+    if id != s.generation {
+        cmds.send(.Tick(s.generation))
+        return
+    }
+    if changed_during_probe(s) {
+        s.choice.retry_at = 0
+        cmds.after(std.time.millis(250), .Tick(id))
+        return
+    }
+    let result = head_sample(data)
+    let was_https = s.choice.https
+    web_completed(mut s.choice, result, Icmp.ticks())
+    if !was_https {
+        if s.choice.https {
+            s.history = Window {}
+            s.failed_web = .Pending
+        } else {
+            s.failed_web = result
+            let original = s.fallback
+            advance(mut s, id, original, mut cmds)
+            return
+        }
+    }
+    s.http_status = data.status
+    advance(mut s, id, result, mut cmds)
+}
+
+priv fn read_link(mut s: State) needs { Icmp, Network } {
+    let row = Route {}
+    let code = Icmp.route(0x01010101, 0, mut row)
+    let key = path_key(row, code)
+    if key != s.link {
+        s.resolved = false
+        s.radio = Radio {}
+    }
+    let other = Route {}
+    let second = Icmp.route(0x08080808, 0, mut other)
+    s.split = key.available && second == 0 && other.index != key.index
+    s.link = key
+    let adapter = Adapter {}
+    if key.available {
+        let _ = Network.adapter(key.index, mut adapter)
+    }
+    s.adapter = adapter
+}
+
+priv fn start_external(mut s: State, id: u64, mut cmds: ui.Cmds<Msg>) needs { Icmp, Tray } {
+    s.sampling_hop = false
+    let selected = mode(s)
+    if !start_icmp(mut s.choice, selected, Icmp.ticks()) {
+        cmds.send(.Web(id))
+    } else {
+        let ip = destination(s)
+        s.poll_step = 0
+        let result = begin_probe(mut s.flight, ip)
+        finish_icmp(mut s, id, result, mut cmds)
+    }
+}
+
+priv fn fill_address(mut s: State, id: u32, ip: u32) {
+    if ip == 0 { s.game_error = true
+        return
+    }
+    if s.slot == 1 {
+        s.address = ipv4(ip)
+        s.first_name = id
+    } else if s.slot == 2 {
+        s.second = ipv4(ip)
+        s.second_name = id
+    } else {
+        s.third = ipv4(ip)
+        s.third_name = id
+    }
+    s.page = 7
+    s.editing_group = true
+    s.invalid = false
+}
+
+priv fn snapshot(s: State) -> Snapshot {
+    if s.local || s.game != 0 { return Snapshot {} }
+    let current = summarize(s.history)
+    let count = checks(current)
+    let span = if count > 0 && s.journal.count >= count { recent(s.journal, 0).at - recent(s.journal, count-1).at } else { 0u64 }
+    Snapshot { stats: current, span, adapter: s.measured, index: s.path.index, site: s.choice.https, time: s.last_time }
+}
+
+priv fn mini_status(s: State, action: i32) -> i32 needs { Tray, std.mem.Arena } {
+    let en = s.en
+    let protocol = if s.choice.https { "HTTPS" } else { "ICMP" }
+    let value = match s.history.points[29] {
+        .Reply(ms) => if en { "$ms ms" } else { "$ms мс" }
+        .Timeout => if en { "No reply" } else { "Нет ответа" }
+        .Error(_) => if en { "Error" } else { "Ошибка" }
+        .Pending => if en { "Waiting" } else { "Ожидание" }
+    }
+    let label = if !s.running { if en { "NetPulse   ·   Stopped" } else { "NetPulse   ·   Остановлено" } }
+        else {
+            let missed = if en { "Missed" } else { "Пропуски" }
+            "$protocol   $value   ·   $missed ${loss(summarize(s.history))}"
+        }
+    let data: std.ffi.CStr = try { std.ffi.CStr.from_str(label)? } catch {
+        std.Malformed { .. } => return -1i32
+    }
+    Tray.hud(action, data)
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { Icmp, Tray, WebProbe, Network, Apps } {
+    if s.checking {
+        let status = WebProbe.release_poll(mut s.releases)
+        s.checking = status == 0
+        if status < 0 { s.releases.source = 2 }
+    }
+    let prior_page = s.page
+    let prior_preferences = preferences(s)
+    let prior_count = s.journal.count
+    let prior_id = s.generation
+    let prior_last = s.history.points[29]
+    let previous_language = s.en
+    if s.running {
+        let now = Icmp.ticks()
+        if monitoring_gap(s.last_event, now) {
+            // Drain any pending Windows operation under its old generation.
+            s.generation += 1
+            interrupt_monitoring(mut s.journal)
+            s.history = Window {}
+            s.gateway = Window {}
+            s.choice = Selection { https: !s.local && mode(s) == .Https }
+            s.cause = .None
+            s.failed_web = .Pending
+            s.http_status = 0
+            sync_tray(mut s)
+            if s.flight.handle == 0 && !s.web_busy { cmds.send(.Tick(s.generation)) }
+        }
+        s.last_event = now
+    }
+    match move msg {
+        .Help => s.page = 9
+        .Updates => {
+            s.page = 13
+            if s.checking { cmds.after(std.time.millis(250), .ReleasePoll) }
+        }
+        .RefreshVersion => {
+            if !s.checking {
+                s.checking = WebProbe.release_start() != 0
+                if s.checking { cmds.after(std.time.millis(250), .ReleasePoll) }
+                else { s.releases.source = 2 }
+            }
+        }
+        .ReleasePoll => {
+            if s.checking && (s.page == 13 || s.page == 4 || s.page == 0) { cmds.after(std.time.millis(250), .ReleasePoll) }
+        }
+        .Second(value) => {
+            s.second_name = 0
+            s.second = move value
+            s.invalid = false
+        }
+        .Third(value) => {
+            s.third_name = 0
+            s.third = move value
+            s.invalid = false
+        }
+        .Extra(id, third) => {
+            if s.running && s.generation == id && s.game != 0 && s.flight.handle == 0 && !s.web_busy {
+                let ip = if third { s.another.ip } else { s.backup.ip }
+                s.poll_step = 0
+                let result = begin_probe(mut s.flight, ip)
+                finish_extra(mut s, id, third, result, mut cmds)
+            }
+        }
+        .ExtraPoll(id, third) => {
+            let result = poll_probe(mut s.flight)
+            finish_extra(mut s, id, third, result, mut cmds)
+        }
+        .Mini => {
+            if s.mini == 1 && Tray.hud(-1, c"") == 1 {
+                s.mini = Tray.hud(0, c"")
+            } else {
+                provide { std.mem.Arena } { s.mini = mini_status(s, 1) }
+            }
+        }
+        .Compare => s.page = 15
+        .Baseline => {
+            s.baseline = snapshot(s)
+            s.wait_second = true
+        }
+        .Forget => {
+            s.baseline = Snapshot {}
+            s.wait_second = false
+        }
+        .Provider => {
+            s.page = 16
+            if s.text_save != 2 { s.text_save = 0 }
+        }
+        .SaveText => {
+            if s.text_save != 2 && s.saved != 2 {
+                provide { std.mem.Arena } {
+                    s.text_save = save_provider(snapshot(s), summarize(s.gateway), s.en)
+                }
+                if s.text_save == 2 { cmds.after(std.time.millis(120), .SavePoll) }
+            }
+        }
+        .Browse(page) => s.catalog_page = page
+        .StarList => {
+            s.page = 17
+            s.catalog_page = 0
+        }
+        .UseStar(i) => {
+            if !s.running && !s.measuring && i < 8 && s.stars.ips[i] != 0 {
+                fill_address(mut s, s.stars.ids[i], s.stars.ips[i])
+            }
+        }
+        .Star(slot) => {
+            let ip = if slot == 1 { server_ip(s.address) } else if slot == 2 { server_ip(s.second) } else { server_ip(s.third) }
+            let id = if slot == 1 { s.first_name } else if slot == 2 { s.second_name } else { s.third_name }
+            let next = s.stars
+            s.star_error = !change_star(mut next, ip, id)
+            if !s.star_error {
+                if Tray.favorites(1, mut next) == 1 { s.stars = next }
+                else { s.star_error = true }
+            }
+        }
+        .Catalog(slot) => {
+            if s.lookup_id == 0 {
+                s.slot = slot
+                s.catalog_page = 0
+                s.search = ""
+                s.game_error = false
+                s.page = 14
+            }
+        }
+        .SearchGame(value) => {
+            s.search = move value
+            s.catalog_page = 0
+        }
+        .GameRegion(us) => {
+            if s.lookup_id == 0 { s.us = us }
+        }
+        .PickGame(id) => {
+            if s.lookup_id == 0 && !s.running && !s.measuring {
+                s.game_error = false
+                if id <= 2 || id >= 7 {
+                    let host = if id >= 7 { id } else if id == 2 { 3u32 } else if s.us { 2u32 } else { 1u32 }
+                    if Network.game_begin(host) != 0 {
+                        s.lookup_id = id
+                        cmds.after(std.time.millis(100), .GameLookup)
+                    } else { s.game_error = true }
+                } else {
+                    fill_address(mut s, id, game_endpoint(id, s.us))
+                }
+            }
+        }
+        .GameLookup => {
+            let ip = Network.game_poll()
+            if ip == 4294967295u32 {
+                cmds.after(std.time.millis(100), .GameLookup)
+            } else {
+                let id = s.lookup_id
+                s.lookup_id = 0
+                if s.page == 14 && !s.running { fill_address(mut s, id, ip) }
+            }
+        }
+        .EditGroup => {
+            s.page = 7
+            s.editing_group = true
+        }
+        .Games => {
+            s.editing_group = false
+            if s.game == 0 && (s.running || s.measuring || s.address.len() == 0) && s.lookup_id == 0 {
+                s.slot = 1
+                s.catalog_page = 0
+                s.search = ""
+                s.game_error = false
+                s.page = 14
+            } else { s.page = 7 }
+        }
+        .GameEdit(value) => {
+            s.first_name = 0
+            s.address = move value
+            s.invalid = false
+        }
+        .GameStart => {
+            let ip = server_ip(s.address)
+            s.invalid = !valid_group(ip, s.second, s.third)
+            if !s.invalid && !s.running && !s.measuring {
+                s.editing_group = false
+                s.game = ip
+                s.active_first = s.first_name
+                s.active_second = s.second_name
+                s.active_third = s.third_name
+                s.backup = Peer { ip: server_ip(s.second) }
+                s.another = Peer { ip: server_ip(s.third) }
+                s.local = false
+                s.paired = false
+                s.page = if s.first_name != 0 || s.backup.ip != 0 || s.another.ip != 0 { 7u32 } else { 0u32 }
+                cmds.send(.Toggle)
+            }
+        }
+        .RouteDetails => s.show_route = !s.show_route
+        .SelectRow(id) => s.selected_row = if s.selected_row == id { 0u64 } else { id }
+        .SortApps => {
+            if !s.apps.busy {
+                s.sort_column = (s.sort_column + 1) % 3
+                s.apps.offset = 0
+                cmds.send(.Programs)
+            }
+        }
+        .AppsView(usage) => {
+            if !s.apps.busy && s.usage != usage {
+                s.sort_column = 0
+                s.usage = usage
+                s.live_apps = false
+                s.app_timer += 1
+                s.apps = Activity {}
+                cmds.send(.Programs)
+            }
+        }
+        .AppsAuto => {
+            s.live_apps = !s.live_apps
+            s.app_timer += 1
+            if s.live_apps { cmds.after(std.time.millis(5000), .AppsTimer(s.app_timer)) }
+        }
+        .AppsTimer(id) => {
+            if s.page == 8 && s.live_apps && id == s.app_timer {
+                if !s.apps.busy && Tray.hidden() == 0 {
+                    s.apps.busy = Apps.start(0) == 1
+                    s.apps.partial = !s.apps.busy
+                    if s.apps.busy { cmds.after(std.time.millis(80), .AppsPoll) }
+                }
+                cmds.after(std.time.millis(5000), .AppsTimer(id))
+            }
+        }
+        .Programs => {
+            if s.page != 8 { s.apps.offset = 0 }
+            s.page = 8
+            if !s.apps.busy {
+                s.apps.busy = Apps.start(s.sort_column * 2 + if s.usage { 1u32 } else { 0u32 }) == 1
+                s.apps.partial = !s.apps.busy
+                if s.apps.busy { cmds.after(std.time.millis(80), .AppsPoll) }
+            }
+        }
+        .AppsPoll => {
+            let status = Apps.poll()
+            if status == 0 { cmds.after(std.time.millis(80), .AppsPoll) }
+            else {
+                s.apps.busy = false
+                s.apps.partial = status == 2
+                let start = s.apps.offset
+                app_page(mut s.apps, start)
+                if s.apps.total == 0 { Apps.release() }
+                if start >= s.apps.total && start > 0 { app_page(mut s.apps, 0) }
+            }
+        }
+        .AppsBack => {
+            let start = s.apps.offset
+            if start >= 6 { app_page(mut s.apps, start - 6) }
+        }
+        .AppsNext => {
+            let start = s.apps.offset + 6
+            if start < s.apps.total { app_page(mut s.apps, start) }
+        }
+        .Period(days) => {
+            if s.page != 11 || s.period != days { s.confirm = false }
+            s.page = 11
+            s.period = days
+            s.totals = Totals {}
+            if Tray.calendar(days, mut s.totals) == 0 { s.archive_error = true }
+        }
+        .Erase => {
+            if s.confirm {
+                s.confirm = false
+                s.archive_error = Tray.calendar(-1, mut s.totals) == 0
+                cmds.send(.Period(s.period))
+            } else { s.confirm = true }
+        }
+        .Speed => s.page = 12
+        .RateMode(mode) => s.continuous = mode
+        .Measure(repeat) => {
+            if s.page == 12 && !s.measuring && !s.repeating && !s.running && !s.web_busy && s.flight.handle == 0 {
+                s.rate_id += 1
+                s.rounds = 0
+                s.speeds = [Rate {}; 16]
+                s.rate = Rate {}
+                s.measuring = WebProbe.rate_start() != 0
+                s.repeating = repeat && s.measuring
+                if s.measuring { cmds.after(std.time.millis(200), .RatePoll) }
+                else { s.rate.error = 1 }
+            }
+        }
+        .RateStop => {
+            s.repeating = false
+            s.continuous = false
+            if s.measuring {
+                s.cancelling = true
+                let _ = WebProbe.rate_cancel()
+            }
+        }
+        .RateAgain(id) => {
+            if rate_due(id, s.rate_id, s.repeating, s.page) && !s.measuring {
+                if s.remaining > 1 {
+                    s.remaining -= 1
+                    cmds.after(std.time.millis(1000), .RateAgain(id))
+                } else {
+                    s.measuring = !s.running && !s.web_busy && s.flight.handle == 0 && WebProbe.rate_start() != 0
+                    if s.measuring { cmds.after(std.time.millis(200), .RatePoll) }
+                    else {
+                        s.repeating = false
+                        s.rate.error = 1
+                    }
+                }
+            }
+        }
+        .RatePoll => {
+            let next = Rate {}
+            if WebProbe.rate_poll(mut next) == 0 { cmds.after(std.time.millis(200), .RatePoll) }
+            else {
+                s.measuring = false
+                if !s.cancelling {
+                    s.rate = next
+                    for k in 0..15u64 { s.speeds[k] = s.speeds[k+1] }
+                    s.speeds[15] = next
+                    s.rounds += 1
+                }
+                s.cancelling = false
+                if s.repeating {
+                    s.remaining = 30
+                    cmds.after(std.time.millis(1000), .RateAgain(s.rate_id))
+                }
+            }
+        }
+        .Inspect(index) => s.hovered_sample = index
+        .Dashboard => s.page = 0
+        .Review(cause) => {
+            s.review = cause
+            s.page = 5
+        }
+        .Details => s.page = 3
+        .Connection => {
+            s.page = 6
+            read_link(mut s)
+            if !s.radio_busy {
+                if Network.radio_begin(s.link.index) == 0 {
+                    s.radio_busy = true
+                    cmds.after(std.time.millis(100), .RadioPoll)
+                } else { s.radio = Radio { wifi: 4 } }
+            }
+        }
+        .RadioPoll => {
+            let radio = Radio {}
+            if Network.radio_poll(mut radio) == 0 {
+                cmds.after(std.time.millis(100), .RadioPoll)
+            } else {
+                s.radio_busy = false
+                if radio.preferred == s.link.index { s.radio = radio }
+                else if s.page == 6 { cmds.send(.Connection) }
+            }
+        }
+        .Resolve => {
+            if !s.resolving {
+                read_link(mut s)
+                if s.radio.wifi == 0 { cmds.send(.Connection) }
+                let err = Network.begin()
+                s.resolving = err == 0
+                s.resolved = err != 0
+                s.lookup = Lookup { error: err }
+                if s.resolving { cmds.after(std.time.millis(100), .ResolvePoll) }
+            }
+        }
+        .ResolvePoll => {
+            let data = Lookup {}
+            if Network.poll(mut data) == 0 {
+                cmds.after(std.time.millis(100), .ResolvePoll)
+            } else {
+                s.lookup = data
+                s.resolving = false
+                s.resolved = true
+                read_link(mut s)
+                if s.page == 6 && s.radio.wifi == 0 { cmds.send(.Connection) }
+            }
+        }
+        .Settings => {
+            s.page = 4
+            if s.checking { cmds.after(std.time.millis(250), .ReleasePoll) }
+        }
+        .Preferences => {
+            s.startup = Tray.startup(-1)
+            s.page = 10
+        }
+        .Startup => s.startup = Tray.startup(if s.startup == 1 { 0i32 } else { 1i32 })
+        .Recovery => {
+            s.recovery = !s.recovery
+            s.notify_failed = false
+        }
+        .Expand => s.expanded = !s.expanded
+        .Log => {
+            s.saved = 0
+            s.page = 1
+            s.offset = 0
+        }
+        .Events => {
+            s.saved = 0
+            s.page = 2
+        }
+        .Older => {
+            if s.offset + 6 < s.journal.count && s.offset < 114 {
+                s.offset += 6
+                if s.offset > 114 { s.offset = 114 }
+            }
+        }
+        .Newer => s.offset = if s.offset > 6 { s.offset - 6 } else { 0u64 }
+        .Toggle => {
+            if s.measuring {
+                s.page = 12
+                return move cmds
+            }
+            s.generation += 1
+            s.running = !s.running
+            if s.running {
+                reset_history(mut s)
+                cmds.send(.Tick(s.generation))
+            } else {
+                sync_tray(mut s)
+            }
+        }
+        .Tick(id) => {
+            if s.running && id == s.generation && s.flight.handle == 0 && !s.web_busy {
+                if !s.local {
+                    let row = Route {}
+                    let code = Icmp.route(destination(s), 0, mut row)
+                    let path = path_key(row, code)
+                    if s.game == 0 && s.page == 6 && path != s.link { cmds.send(.Connection) }
+                    if path != s.path {
+                        if !s.journal.episodes.active { s.journal.episodes.streak = 0 }
+                        s.wait_second = false
+                        s.path = path
+                        s.measured = Adapter {}
+                        if path.available && s.game == 0 {
+                            let _ = Network.adapter(path.index, mut s.measured)
+                        }
+                        s.cause = .None
+                        s.history = Window {}
+                        s.gateway = Window {}
+                        s.choice.retry_at = 0
+                        s.failed_web = .Pending
+                        s.http_status = 0
+                    }
+                    let compare = check_hop(s.paired, mode(s), s.history.points[29], s.failed_web)
+                    s.hop = if compare && code == 0 && usable_hop(row.hop) { row.hop } else { 0u32 }
+                    s.direct = code == 0 && row.hop == 0
+                    s.route_error = code
+                }
+                s.staged = .Pending
+                s.fallback = .Pending
+                if s.hop != 0 {
+                    s.sampling_hop = true
+                    s.poll_step = 0
+                    let result = begin_probe(mut s.flight, s.hop)
+                    finish_icmp(mut s, id, result, mut cmds)
+                } else {
+                    start_external(mut s, id, mut cmds)
+                }
+            }
+        }
+        .External(id) => {
+            if s.running && id == s.generation && s.flight.handle == 0 && !s.web_busy {
+                start_external(mut s, id, mut cmds)
+            }
+        }
+        .Web(id) => {
+            if s.running && id == s.generation && !s.web_busy && s.flight.handle == 0 {
+                let code = WebProbe.start()
+                if code == 0 {
+                    s.web_busy = true
+                    // WinHTTP records the duration in its worker, independent of UI polling.
+                    cmds.after(std.time.millis(100), .WebPoll(id))
+                } else {
+                    finish_web(mut s, id, HeadResult { error: code }, mut cmds)
+                }
+            }
+        }
+        .WebPoll(id) => {
+            let data = HeadResult {}
+            if WebProbe.poll(mut data) == 0 {
+                cmds.after(std.time.millis(100), .WebPoll(id))
+            } else {
+                finish_web(mut s, id, data, mut cmds)
+            }
+        }
+        .Protocol(method) => {
+            if s.method != method {
+                s.method = method
+                s.generation += 1
+                reset_history(mut s)
+                if s.running { cmds.send(.Tick(s.generation)) }
+            }
+        }
+        .Poll(id) => {
+            let result = poll_probe(mut s.flight)
+            finish_icmp(mut s, id, result, mut cmds)
+        }
+        .ExportCsv => {
+            provide { std.mem.Arena } {
+                s.saved = export_rows(s.journal, s.page == 2, s.running, ipv4(destination(s)), s.en)
+            }
+            if s.saved == 2 { cmds.after(std.time.millis(120), .SavePoll) }
+        }
+        .SavePoll => {
+            let result = Tray.save_result()
+            if s.text_save == 2 { s.text_save = result } else { s.saved = result }
+            if result == 2 { cmds.after(std.time.millis(120), .SavePoll) }
+        }
+        .Clear => {
+            s.generation += 1
+            reset_history(mut s)
+            if s.running { cmds.send(.Tick(s.generation)) }
+        }
+        .Language => {
+            s.en = !s.en
+            sync_tray(mut s)
+        }
+        .Alerts => {
+            s.alerts = !s.alerts
+            s.notify_failed = false
+            sync_tray(mut s)
+        }
+        .Theme => {
+            s.light = !s.light
+            let _ = Tray.caption(if s.light { 1i32 } else { 0i32 })
+        }
+        .Target(target) => {
+            s.saved_target = if target == 1 { 1i32 } else if target == 2 { 2i32 } else { 0i32 }
+            let local = target == 1
+            let paired = target == 2
+            if local != s.local || paired != s.paired || s.game != 0 {
+                s.game = 0
+                s.active_first = 0
+                s.active_second = 0
+                s.active_third = 0
+                s.backup = Peer {}
+                s.another = Peer {}
+                s.running = false
+                s.generation += 1
+                s.local = local
+                s.paired = paired
+                reset_history(mut s)
+            }
+        }
+    }
+    if s.mini == 1 && (prior_id != s.generation || prior_count != s.journal.count || prior_last != s.history.points[29] || previous_language != s.en) {
+        provide { std.mem.Arena } { s.mini = mini_status(s, 2) }
+    }
+    if prior_count > s.journal.count { s.selected_row = 0 }
+    if s.page != prior_page || prior_id != s.generation { s.hovered_sample = 30 }
+    if s.page != 12 { s.continuous = false }
+    if s.page != 12 && s.repeating {
+        s.repeating = false
+        if s.measuring {
+            s.cancelling = true
+            let _ = WebProbe.rate_cancel()
+        }
+    }
+    let updated = preferences(s)
+    if updated != prior_preferences { s.pref_error = Tray.settings(updated) != updated }
+    if s.page != 8 && !s.apps.busy && (s.apps.total != 0 || s.apps.partial || s.usage) {
+        Apps.release()
+        s.apps = Activity {}
+        s.sort_column = 0
+        s.usage = false
+    }
+    if s.page != 8 && s.live_apps {
+        s.live_apps = false
+        s.app_timer += 1
+    }
+    move cmds
+}
+
+priv fn note(s: State) -> str {
+    let en = s.en
+    if s.game != 0 { return if en { "ICMP measures host response, not in-game latency." } else { "Пинг до сервера может отличаться от задержки в игре." } }
+    if !s.running { return if en { "Monitoring stopped." } else { "Проверка остановлена." } }
+    if s.choice.checking {
+        return if en { "Checking whether ICMP is available again…" } else { "Проверяю, снова ли доступен ICMP…" }
+    }
+    if s.choice.https {
+        return match s.history.points[29] {
+            .Pending => if en { "Waiting for HTTPS headers…" } else { "Ожидание заголовков HTTPS…" }
+            .Reply(_) => if en { "HTTPS · HTTP ${s.http_status} · Includes connection and TLS" } else { "HTTPS · HTTP ${s.http_status} · Время включает подключение и TLS" }
+            .Timeout => if en { "HTTPS request timed out." } else { "Тайм-аут запроса HTTPS." }
+            .Error(code) => if en { "HTTPS · Windows error $code" } else { "HTTPS · Ошибка Windows $code" }
+        }
+    }
+    if s.web_busy && s.fallback != .Pending {
+        return if en { "ICMP unavailable. Trying HTTPS…" } else { "Нет ответа ICMP. Проверяю HTTPS…" }
+    }
+    if s.failed_web is .Error(code) {
+        return if en { "No ICMP reply. HTTPS error $code." } else { "Нет ответа ICMP. Ошибка HTTPS $code." }
+    }
+    if s.failed_web is .Timeout {
+        return if en { "No ICMP reply. HTTPS timed out." } else { "Нет ответа ICMP. Тайм-аут HTTPS." }
+    }
+    if s.paired {
+        match compare_pair(s.gateway.points[29], s.history.points[29]) {
+            .Both => return if en { "Both targets replied." } else { "Обе цели ответили." }
+            .OutsideSilent => return if en { "Gateway replied. No reply from 1.1.1.1." } else { "Шлюз ответил. От 1.1.1.1 ответа нет." }
+            .HopSilent => return if en { "1.1.1.1 replied. Gateway may filter ICMP." } else { "1.1.1.1 ответил. Шлюз может фильтровать ICMP." }
+            .Silent => return if en { "Neither replied. Cause unknown." } else { "Обе цели без ответа. Причина неизвестна." }
+            .Unknown => {}
+        }
+    }
+    match s.history.points[29] {
+        .Pending => if en { "Waiting for a sample" } else { "Ожидание замера" }
+        .Error(code) => if en { "Windows error $code. Excluded from loss." } else { "Ошибка Windows $code. Исключена из потерь." }
+        .Timeout => if en { "No reply in 400 ms. ICMP may be filtered." } else { "За 400 мс ответа нет. Возможна фильтрация ICMP." }
+        .Reply(_) => {
+            if s.local { return if en { "Loopback replied. Internet access is untested." } else { "Компьютер ответил. Доступ в интернет не проверялся." } }
+            if en { "1.1.1.1 replied. DNS and other services are untested." } else { "1.1.1.1 ответил. DNS и другие сервисы не проверялись." }
+        }
+    }
+}
+
+priv fn metric(mut v: ui.View<Msg>, key: str, name: str, value: str, muted: ui.StyleId, number: ui.StyleId) {
+    v.col(key, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.text("label", name, muted)
+        v.text("value", value, number)
+    }
+}
+
+// Geometry is in logical points. The same artwork works at every Windows DPI.
+priv fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
+
+priv fn tone(light: bool, day: u32, night: u32) -> ui.Color {
+    rgb(if light { day } else { night })
+}
+
+priv fn sea(light: bool) -> ui.Color { tone(light, 0x195ac8, 0x91bcff) }
+priv fn text_ink(light: bool) -> ui.Color { tone(light, 0x142039, 0xf0f5ff) }
+priv fn secondary(light: bool) -> ui.Color { tone(light, 0x506079, 0xb4c2d9) }
+priv fn tint(light: bool) -> ui.Color { tone(light, 0xe2edff, 0x213e68) }
+priv fn wash(light: bool) -> ui.Color { tone(light, 0xf3f6fb, 0x192538) }
+priv fn amber(light: bool) -> ui.Color { tone(light, 0xa44512, 0xffb27f) }
+
+priv fn typeface(mut v: ui.View<Msg>, ink: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink) })
+}
+
+priv fn stroke(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { ink, width, caps: ui.CAP_ROUND }
+}
+
+priv fn segment(mut c: ui.canvas.Ctx, x: f32, y: f32, u: f32, w: f32, pen: ui.canvas.StrokeStyle) {
+    c.line(ui.canvas.Pt.new(x,y), ui.canvas.Pt.new(u,w), pen)
+}
+
+priv fn loop_mark(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, pen: ui.canvas.StrokeStyle) {
+    c.arc(ui.canvas.Pt.new(x,y), r, 0.0, 6.283, pen)
+}
+
+priv fn dot(mut c: ui.canvas.Ctx, x: f32, y: f32, size: f32, ink: ui.Color) {
+    segment(mut c, x, y, x + 0.1, y, stroke(ink, size))
+}
+
+priv fn symbol(mut v: ui.View<Msg>, id: u32, ink: ui.Color) {
+    v.canvas("symbol", ui.Size { w: 24.0, h: 24.0 }) { mut c, _ =>
+        let p = stroke(ink, 1.85)
+        if id == 0 {
+            segment(mut c, 3.0, 11.0, 12.0, 3.0, p)
+            segment(mut c, 12.0, 3.0, 21.0, 11.0, p)
+            segment(mut c, 5.0, 10.0, 5.0, 20.0, p)
+            segment(mut c, 19.0, 10.0, 19.0, 20.0, p)
+            segment(mut c, 5.0, 20.0, 19.0, 20.0, p)
+            segment(mut c, 12.0, 20.0, 12.0, 15.0, p)
+        } else if id == 1 {
+            loop_mark(mut c, 12.0, 12.0, 8.5, p)
+            segment(mut c, 12.0, 7.0, 12.0, 12.0, p)
+            segment(mut c, 12.0, 12.0, 15.0, 14.0, p)
+        } else if id == 2 {
+            for i in 0..4u64 {
+                let x = 4.5 + i.to_f32() * 5.0
+                let h = if i == 1 { 5.0 } else if i == 2 { 11.0 } else if i == 3 { 3.0 } else { 14.0 }
+                segment(mut c, x, h, x, 20.0, stroke(ink, 2.7))
+            }
+        } else if id == 3 {
+            for i in 0..2u64 {
+                let y = 7.5 + i.to_f32() * 9.0
+                let x = 8.5 + i.to_f32() * 7.0
+                segment(mut c, 3.0, y, x-3.0, y, p)
+                segment(mut c, x+3.0, y, 21.0, y, p)
+                loop_mark(mut c, x, y, 2.8, p)
+            }
+        } else if id == 4 {
+            c.arc(ui.canvas.Pt.new(12.0,12.0), 8.6, -0.3, 4.4, p)
+            c.arc(ui.canvas.Pt.new(17.0,7.0), 6.7, 1.5, 3.6, p)
+        } else if id == 7 {
+            loop_mark(mut c, 12.0, 12.0, 7.5, p)
+            for i in 0..2u64 {
+                let x = 2.0 + i.to_f32() * 14.0
+                segment(mut c, x, 12.0, x+6.0, 12.0, p)
+                segment(mut c, 12.0, x, 12.0, x+6.0, p)
+            }
+        } else if id == 8 {
+            for i in 0..4u64 {
+                let x = 7.0 + (i % 2).to_f32() * 10.0
+                let y = 7.0 + (i / 2).to_f32() * 10.0
+                loop_mark(mut c, x, y, 3.2, p)
+            }
+        } else if id == 5 {
+            loop_mark(mut c, 12.0, 12.0, 4.3, p)
+            segment(mut c, 12.0, 2.0, 12.0, 4.0, p)
+            segment(mut c, 12.0, 20.0, 12.0, 22.0, p)
+            segment(mut c, 2.0, 12.0, 4.0, 12.0, p)
+            segment(mut c, 20.0, 12.0, 22.0, 12.0, p)
+            segment(mut c, 5.0, 5.0, 6.5, 6.5, p)
+            segment(mut c, 17.5, 17.5, 19.0, 19.0, p)
+            segment(mut c, 19.0, 5.0, 17.5, 6.5, p)
+            segment(mut c, 5.0, 19.0, 6.5, 17.5, p)
+        } else {
+            let line = stroke(ink, 2.4)
+            segment(mut c, 1.5, 12.0, 6.0, 12.0, line)
+            segment(mut c, 6.0, 12.0, 9.5, 3.0, line)
+            segment(mut c, 9.5, 3.0, 14.0, 21.0, line)
+            segment(mut c, 14.0, 21.0, 17.5, 12.0, line)
+            segment(mut c, 17.5, 12.0, 22.5, 12.0, line)
+        }
+    }
+}
+
+priv fn danger(light: bool) -> ui.Color {
+    tone(light, 0xba303c, 0xff909a)
+}
+
+priv fn success(light: bool) -> ui.Color {
+    tone(light, 0x13734d, 0x69d5a3)
+}
+
+priv fn control(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, light: bool, move msg: Msg) {
+    let primary = kind == .Primary
+    let active = kind == .Secondary
+    let bg = if primary { sea(light) } else if active { tone(light, 0xedf2fa, 0x23334b) } else { ui.Color.clear() }
+    let ink = if key == "clear" || key == "erase" { danger(light) } else if primary { tone(light, 0xffffff, 0x091c39) } else if active { text_ink(light) } else { secondary(light) }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(bg), color: .Some(ink), radius: 8.0, focus_for: id
+        hover_bg: .Some(if primary { tone(light, 0x1147aa, 0xbbd6ff) } else { tone(light, 0xdde9fb, 0x304767) })
+        pressed_bg: .Some(if primary { tone(light, 0x123882, 0x76aaff) } else { tone(light, 0xcadcf6, 0x38547a) })
+        font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
+        pad: ui.Insets.xy(if primary { 16.0 } else { 10.0 }, if primary { 10.0 } else { 7.0 })
+    })
+    v.button_box(key, label, .Hug, .Fixed(if primary { 40.0 } else { 36.0 }), st, move msg)
+}
+
+priv fn option(mut v: ui.View<Msg>, key: str, label: str, chosen: bool, light: bool, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(if chosen { tint(light) } else { ui.Color.clear() })
+        color: .Some(if chosen { sea(light) } else { secondary(light) })
+        hover_bg: .Some(tone(light, 0xdbe8fc, 0x293f60))
+        pressed_bg: .Some(tone(light, 0xcadcf6, 0x38547a))
+        radius: 8.0, focus_for: id
+        pad: ui.Insets.xy(12.0, 7.0)
+        font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
+    })
+    v.button_box(key, label, .Hug, .Fixed(36.0), st, move msg)
+    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+priv fn nav_item(mut v: ui.View<Msg>, key: str, title: str, shortcut: str, icon: u32, selected: bool, light: bool, move msg: Msg) {
+    let ink = if selected { sea(light) } else { secondary(light) }
+    let font = typeface(mut v, ink, 14.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0) })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(44.0) }) { mut v =>
+        let id = v.scope_id().child("hit")
+        let st = v.style(ui.Style {
+            bg: .Some(if selected { tint(light) } else { ui.Color.clear() })
+            hover_bg: .Some(tone(light, 0xe6edf9, 0x263853)), pressed_bg: .Some(tint(light))
+            font: ui.Font.sized(0.0, ui.FACE_REGULAR), color: .Some(ui.Color.clear()), radius: 10.0, focus_for: id
+        })
+        v.button_box("hit", title, .Fill, .Fill, st, move msg)
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 4.0, style: pad }) { mut v =>
+            v.decorative()
+            v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(20.0), style: v.style(ui.Style { bg: .Some(if selected { ink } else { ui.Color.clear() }), radius: 1.5 }) })
+            symbol(mut v, icon, ink)
+            v.text("label", title, font)
+            if shortcut != "" {
+                v.space()
+                v.text("key", shortcut, typeface(mut v, secondary(light), 12.0, ui.FACE_MEDIUM))
+            }
+        }
+    }
+}
+
+priv fn rail(s: State, mut v: ui.View<Msg>) {
+    let en = s.en
+    let light = s.light
+    let sidebar = v.style(ui.Style { bg: .Some(tone(light, 0xeff3fa, 0x141f31)), pad: ui.Insets.xy(8.0, 14.0) })
+
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(7.0, 0.0) })
+    let small = typeface(mut v, secondary(light), 13.5, ui.FACE_MEDIUM)
+    v.col("rail", ui.Box { w: .Fixed(178.0), h: .Fill, gap: 5.0, style: sidebar }) { mut v =>
+        
+
+
+
+
+        nav_item(mut v, "home", if en { "Home" } else { "Главная" }, "F2", 0, s.page == 0, light, .Dashboard)
+        nav_item(mut v, "history", if en { "History" } else { "История" }, "F3", 1, s.page == 1 || s.page == 2 || s.page == 5 || s.page == 11, light, .Log)
+        nav_item(mut v, "details", if en { "Details" } else { "Подробности" }, "F4", 2, s.page == 3 || s.page == 15 || s.page == 16, light, .Details)
+        nav_item(mut v, "network", if en { "Network" } else { "Сеть" }, "F5", 6, s.page == 6, light, .Connection)
+        v.rect("toolsGap", ui.Box { h: .Fixed(10.0) })
+        nav_item(mut v, "games", if en { "Games" } else { "Игры" }, "F7", 7, s.page == 7 || s.page == 14 || s.page == 17, light, .Games)
+        nav_item(mut v, "programs", if en { "Apps" } else { "Приложения" }, "F8", 8, s.page == 8, light, .Programs)
+        v.space()
+        nav_item(mut v, "settings", if en { "Settings" } else { "Настройки" }, "F6", 3, s.page == 4 || s.page == 10 || s.page == 13, light, .Settings)
+        nav_item(mut v, "theme", if light { if en { "Dark theme" } else { "Тёмная тема" } } else if en { "Light theme" } else { "Светлая тема" }, "", if light { 4u32 } else { 5u32 }, false, light, .Theme)
+        v.row("live", ui.Box { h: .Fixed(30.0), gap: 8.0, style: pad, align: .Center }) { mut v =>
+            let failed = s.running && only_errors(summarize(s.history))
+            let color = if failed { danger(light) } else if s.measuring || s.repeating { sea(light) } else if !s.running { secondary(light) } else if s.journal.episodes.active { amber(light) } else { sea(light) }
+            v.rect("indicator", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(color), radius: 4.0 }) })
+            v.text("label", if failed { if en { "Test error" } else { "Ошибка замера" } } else if s.measuring || s.repeating { if en { "Speed test" } else { "Тест скорости" } } else if s.running { if en { "Checking" } else { "Проверка идёт" } } else if en { "Not running" } else { "Остановлено" }, small)
+        }
+    }
+}
+
+priv fn trend(s: State, mut v: ui.View<Msg>, w: f32, h: f32, muted: ui.StyleId) {
+    let light = s.light
+    let ink = sea(light)
+    let stats = summarize(s.history)
+    let peak = stats.peak
+    let limit = if peak < 10 { 10u64 } else { ((peak.to_u64() + 9) / 10) * 10 }
+    let top = limit.to_f32()
+    let gray = secondary(light)
+    let en = s.en
+    let unit = if en { "ms" } else { "мс" }
+    let count = stats.received + stats.missed + stats.errors
+    let axis = if stats.received > 0 { 48.0 } else { 0.0 }
+    let plot = w - axis
+    if stats.received == 0 {
+        v.col("noLatency", ui.Box { h: .Fixed(h), w: .Fill, align: .Center }) { mut v =>
+            v.space()
+            v.text("empty", if en { "No response times yet" } else { "Пока нет данных о времени ответа" }, muted)
+            v.space()
+        }
+    } else {
+        v.row("plot", ui.Box { align: .Center }) { mut v =>
+            if stats.received > 0 {
+                v.col("scale", ui.Box { w: .Fixed(axis), h: .Fixed(h) }) { mut v =>
+                    v.text("high", "$limit", muted)
+                    v.space()
+                    v.text("mid", "${limit / 2}", muted)
+                    v.space()
+                    v.text("zero", "0", muted)
+                }
+            }
+            v.canvas("trend", ui.Size { w: plot, h }) { mut c, _ =>
+                for k in 0..3u64 {
+                    let y = 9.0 + (h - 18.0) * k.to_f32() / 2.0
+                    segment(mut c, 1.0, y, plot-1.0, y, stroke(gray.with_alpha(0.22), 1.0))
+                }
+                let slots = if count > 1 { count - 1 } else { 1u64 }
+                let step = (plot - 16.0) / slots.to_f32()
+                let previous: f32 = -1.0
+                for i in 0..30u64 {
+                    let x = if count == 1 { plot / 2.0 } else { plot - 8.0 - (29u64 - i).to_f32() * step }
+                    if s.hovered_sample == i {
+                    segment(mut c, x, 4.0, x, h-4.0, stroke(ink.with_alpha(0.5), 1.0))
+                }
+                match s.history.points[i] {
+                        .Reply(ms) => {
+                            let y = h - 9.0 - (h - 18.0) * ms.to_f32() / top
+                            if previous >= 0.0 {
+                                segment(mut c, x - step, previous, x, y, stroke(ink, 2.0))
+                            }
+                            if i == 29 { dot(mut c, x, y, 16.0, ink.with_alpha(0.18)) }
+                            dot(mut c, x, y, if i == 29 { 9.0 } else { 4.0 }, ink)
+                            previous = y
+                        }
+                        .Timeout => {
+                            segment(mut c, x, h-18.0, x, h-9.0, stroke(amber(light), 5.0))
+                            previous = -1.0
+                        }
+                        .Error(_) => {
+                            segment(mut c, x-3.0, h-15.0, x+3.0, h-9.0, stroke(danger(light), 2.0))
+                            segment(mut c, x-3.0, h-9.0, x+3.0, h-15.0, stroke(danger(light), 2.0))
+                            previous = -1.0
+                        }
+                        .Pending => previous = -1.0
+                    }
+                }
+            }
+            v.on_input(|move e| {
+                if e.kind is .Leave || e.kind is .Cancel { return .Send(Msg.Inspect(30)) }
+                if e.kind is .Move {
+                    let slots = if count > 1 { count - 1 } else { 1u64 }
+                    let step = (plot - 16.0) / slots.to_f32()
+                    let index = 29u64
+                    for k in 0..30u64 {
+                        if k < count && e.x <= plot - 8.0 - (k.to_f32()-0.5)*step { index = 29u64-k }
+                    }
+                    return .Send(Msg.Inspect(index))
+                }
+                .Pass
+            })
+        }
+    }
+    v.row("legend", ui.Box {}) { mut v =>
+        let misses = stats.missed
+        let errors = stats.errors
+        let message = if errors > 0 {
+            if en { "Missed  $misses    × Errors  $errors" } else { "Без ответа  $misses    × Ошибок  $errors" }
+        } else if misses > 0 {
+            if en { "No reply  $misses" } else { "Без ответа  $misses" }
+        } else if en { "No missed replies" } else { "Без пропусков" }
+        v.text("count", message, muted)
+        v.space()
+        if stats.received > 0 && s.hovered_sample < 30 && s.hovered_sample + count >= 30 {
+            let sample = result_text(s.history.points[s.hovered_sample], en)
+            v.text("point", "#${s.hovered_sample + count - 29}   $sample", typeface(mut v, ink, 14.0, ui.FACE_SEMIBOLD))
+        } else if stats.received != 0 {
+            v.text("peak", if en { "Peak  $peak $unit" } else { "Максимум  $peak $unit" }, muted)
+        }
+    }
+}
+priv fn result_text(value: Sample, en: bool) -> str {
+    match value {
+        .Pending => "—"
+        .Timeout => if en { "No reply" } else { "Нет ответа" }
+        .Error(_) => if en { "Check failed" } else { "Ошибка проверки" }
+        .Reply(ms) => if en { "$ms ms" } else { "$ms мс" }
+    }
+}
+
+priv fn journal_view(s: State, mut v: ui.View<Msg>, normal: ui.StyleId, muted: ui.StyleId) {
+    let en = s.en
+    let j_count = s.journal.count
+    let events = s.page == 2
+    let title = if events {
+        if en { "Up to 6 periods without a reply" } else { "Последние перебои" }
+    } else {
+        let kept = if j_count > 120 { 120u64 } else { j_count }
+        if en { "Recent checks  ·  $kept" } else { "Последние проверки  ·  $kept" }
+    }
+
+    let clock_label = if en { "From session start · min:sec" } else { "От начала сеанса · мин:сек" }
+    v.row("scope", ui.Box {}) { mut v =>
+        let status = if s.saved == 1 { if en { "CSV saved" } else { "Файл CSV сохранён" } }
+            else if s.saved < 0 { if en { "Save failed" } else { "Не удалось сохранить" } } else { title }
+        v.text("heading", status, normal)
+        v.space()
+        v.text("clock", clock_label, muted)
+    }
+    if events && s.journal.episodes.total == 0 {
+        v.text("empty", if en { "No interruptions yet" } else { "Перебоев пока нет" }, normal)
+    } else if !events && j_count == 0 {
+        v.text("empty", if en { "Start a check on Home to see results here." } else { "Нажмите «Начать проверку» на главной, чтобы увидеть результаты." }, normal)
+    } else {
+        if !events && !s.expanded {
+            v.row("columns", ui.Box { w: .Fill, gap: 12.0, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) }) }) { mut v =>
+                v.text_box("id", "№", .Fixed(48.0), .Hug, muted)
+                v.text("time", if en { "Time" } else { "Время" }, muted)
+                v.space()
+                v.text_box("method", if en { "Method" } else { "Способ" }, .Fixed(112.0), .Hug, muted)
+                v.text_box("result", if en { "Result" } else { "Результат" }, .Fixed(144.0), .Hug, muted)
+            }
+        }
+        for i in 0..6u64 {
+            let age = i + s.offset
+            if (events && i < s.journal.episodes.total) || (!events && age < j_count) {
+                v.row_ix(i, ui.Box { align: .Center, h: .Fixed(36.0), gap: 12.0, style: v.style(ui.Style { bg: .Some(if !events && s.selected_row == j_count - age { tint(s.light) } else if i % 2 == 0 { wash(s.light) } else { ui.Color.clear() }), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) }) }, |mut v| {
+                    if events {
+                        let item = s.journal.incidents[i]
+                        let end_label = if item.interrupted { if en { "Paused" } else { "Пауза" } }
+                        else if item.closed { elapsed(item.stop) } else if !s.running {
+                            if en { "Stopped" } else { "Остановлено" }
+                        } else if en { "Ongoing" } else { "Продолжается" }
+                        v.text("id", "#${s.journal.episodes.total - i}", muted)
+                        v.text("interval", "${elapsed(item.start)}  —  $end_label", normal)
+                        v.space()
+                        v.text("misses", if en { "Missed replies  ${item.misses}" } else { "Без ответа  ${item.misses}" }, normal)
+                        if item.cause != .None {
+                            control(mut v, "why", if en { "Why?" } else { "Почему?" }, .Secondary, s.light, .Review(item.cause))
+                        }
+                    } else {
+                        let row = recent(s.journal, age)
+                        v.text_box("id", "#${j_count - age}", .Fixed(48.0), .Hug, muted)
+                        v.text("time", elapsed(row.at), normal)
+                        v.space()
+                        if (s.paired || row.gateway != .Pending) && s.expanded {
+                            let hop = result_text(row.gateway, en)
+                            v.text("hop", if en { "Gateway  $hop" } else { "Шлюз  $hop" }, muted)
+                        }
+                        let ip = ipv4(destination(s))
+                        let protocol = if row.https { "HTTPS" } else { "ICMP" }
+                        let label = if s.expanded { "$protocol  $ip" } else if s.local {
+                            if en { "This computer" } else { "Компьютер" }
+                        } else if row.https {
+                            if en { "Website" } else { "Сайт" }
+                        } else if en { "Direct" } else { "Напрямую" }
+                        let value = result_text(row.primary, en)
+                        let result_ink = match row.primary {
+                            .Timeout => amber(s.light)
+                            .Error(_) => danger(s.light)
+                            _ => text_ink(s.light)
+                        }
+                        if s.expanded { v.text("primary", "$label    $value", normal) }
+                        else {
+                            v.text_box("method", label, .Fixed(112.0), .Hug, muted)
+                            v.text_box("primary", value, .Fixed(144.0), .Hug, typeface(mut v, result_ink, 14.0, ui.FACE_MEDIUM))
+                        }
+                    }
+                })
+                if !events { v.on_click(.SelectRow(j_count - age)) }
+            }
+        }
+        if !events {
+            v.row("nav", ui.Box { gap: 8.0 }) { mut v =>
+                if s.offset > 0 {
+                    control(mut v, "newer", if en { "Newer" } else { "Новее" }, .Secondary, s.light, .Newer)
+                }
+                v.space()
+                if s.offset + 6 < j_count && s.offset < 114 {
+                    control(mut v, "older", if en { "Older" } else { "Старее" }, .Secondary, s.light, .Older)
+                }
+            }
+        }
+    }
+}
+
+priv fn headline(state: Summary, local: bool, en: bool) -> str {
+    match state {
+        .Ready => if local { if en { "Check this computer" } else { "Проверка компьютера" } } else if en { "Check your connection" } else { "Проверка интернета" }
+        .Stopped => if en { "Check stopped" } else { "Проверка остановлена" }
+        .Waiting => if en { "Checking…" } else { "Идёт проверка…" }
+        .Answered => if en { "Connected" } else { "Связь есть" }
+        .LocalReply => if en { "Computer responded" } else { "Компьютер отвечает" }
+        .Recovered => if en { "Back online" } else { "Связь восстановлена" }
+        .Miss => if en { "No reply yet" } else { "Ответа пока нет" }
+        .Repeated => if en { "Several missed replies" } else { "Ответов по-прежнему нет" }
+        .Failed => if en { "Check failed" } else { "Проверка не удалась" }
+    }
+}
+
+priv fn explanation(state: Summary, local: bool, en: bool) -> str {
+    match state {
+        .Ready => if local { if en { "This checks only your computer." } else { "Проверим только этот компьютер, без выхода в интернет." } } else if en { "See how quickly the test server responds and spot interruptions." } else { "Узнайте, как быстро отвечает сервер и бывают ли перебои." }
+        .Stopped => if en { "Your results are saved here until the next check or exit." } else { "Результаты доступны до новой проверки или выхода." }
+        .Waiting => if en { "The first result will appear here." } else { "Первый результат появится здесь через несколько секунд." }
+        .Answered => if en { "The test server responded. Checks will continue automatically." } else { "Сервер ответил. Продолжаем проверять связь." }
+        .LocalReply => if en { "Internet access is not checked in this mode." } else { "В этом режиме доступ в интернет не проверяется." }
+        .Recovered => if en { "The server is responding again." } else { "После перерыва сервер снова ответил." }
+        .Miss => if en { "We’ll try again automatically in a few seconds." } else { "Через несколько секунд попробуем ещё раз." }
+        .Repeated => if local { if en { "Check the details for this computer." } else { "Откройте подробности проверки компьютера." } } else if en { "Try another website. The test server may be unavailable." } else { "Попробуйте открыть другой сайт. Возможно, недоступен только сервер." }
+        .Failed => if en { "Open Details to see what went wrong." } else { "Откройте «Подробности», чтобы узнать причину." }
+    }
+}
+
+priv fn info_row(mut v: ui.View<Msg>, key: str, icon: u32, title: str, detail: str, light: bool, label: ui.StyleId, muted: ui.StyleId, move msg: Msg) {
+    let ink = sea(light)
+    let inset = v.style(ui.Style { pad: ui.Insets.xy(18.0, 0.0) })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(72.0) }) { mut v =>
+        let id = v.scope_id().child("open")
+        let st = v.style(ui.Style {
+            bg: .Some(wash(light)), hover_bg: .Some(tone(light, 0xe8effb, 0x263853)), pressed_bg: .Some(tint(light))
+            radius: 8.0, focus_for: id, font: ui.Font.sized(0.0, ui.FACE_REGULAR), color: .Some(ui.Color.clear())
+        })
+        v.button_box("open", title, .Fill, .Fill, st, move msg)
+        v.row("content", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 14.0, style: inset }) { mut v =>
+            v.decorative()
+            symbol(mut v, icon, ink)
+            v.col("copy", ui.Box { gap: 3.0, w: .Fill }) { mut v =>
+                v.text("title", title, label)
+                v.text("detail", detail, muted)
+            }
+            v.canvas("arrow", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ =>
+                segment(mut c, 5.0, 3.0, 10.0, 8.0, stroke(ink, 1.6))
+                segment(mut c, 10.0, 8.0, 5.0, 13.0, stroke(ink, 1.6))
+            }
+        }
+    }
+}
+
+priv fn home(s: State, mut v: ui.View<Msg>, normal: ui.StyleId, muted: ui.StyleId, panel: ui.StyleId, width: f32) {
+    let en = s.en
+    let last = s.history.points[29]
+    let state = overview(s.running, s.local, s.journal, last)
+    let cause: Cause = if s.running { s.cause } else { .None }
+    let title = if s.game != 0 { if s.active_first != 0 { game_title(s.active_first) } else if en { "Game server" } else { "Игровой сервер" } } else { match cause {
+        .Slow => if en { "Slow responses" } else { "Медленные ответы" }
+        .Unstable => if en { "Intermittent replies" } else { "Связь с перебоями" }
+        .Server => if en { "Website error" } else { "Ошибка на сайте" }
+        .Secure => if en { "Secure check failed" } else { "Сбой защищённой связи" }
+        .Denied => if en { "Check blocked" } else { "Проверка заблокирована" }
+        .NoRoute => if en { "No network route" } else { "Нет пути к серверу" }
+        .Local => if en { "Computer check failed" } else { "Сбой проверки компьютера" }
+        .Connection => if en { "Connection failed" } else { "Сайт недоступен" }
+        _ => headline(state, s.local, en)
+    } }
+    let detail = if s.game != 0 && !s.running { if en { "Monitoring stopped." } else { "Проверка остановлена." } } else if s.game != 0 && last == .Timeout { if en { "No reply. The server may block ping." } else { "Нет ответа. Сервер может блокировать пинг." } } else if cause == .None { explanation(state, s.local, en) } else { reason(cause, en) }
+    let light = s.light
+    let idle = state == .Ready && s.game == 0
+    let chart_h = 74.0 + (v.height() - 532.0) * 0.6
+    let issue = state == .Miss || state == .Failed || state == .Repeated || cause == .Slow || cause == .Server || cause == .Unstable
+    let ink = if state == .Failed || cause == .Denied { danger(light) } else if issue { amber(light) } else if cause == .None && !s.local && s.game == 0 && s.running && summarize(s.history).received > 0 { success(light) } else { sea(light) }
+    let heading = typeface(mut v, text_ink(light), if title.len() > 38 { 24.0 } else { 26.0 }, ui.FACE_SEMIBOLD)
+    let label = typeface(mut v, text_ink(light), 16.0, ui.FACE_SEMIBOLD)
+    let subject = if s.game != 0 { ipv4(s.game) } else if s.local { if en { "Computer" } else { "Компьютер" } } else if s.choice.https {
+        if en { "Website" } else { "Сайт" }
+    } else if en { "Server" } else { "Сервер" }
+    let response = match last {
+        .Reply(ms) => if en { "$subject responded in $ms ms" } else { "$subject ответил за $ms мс" }
+        .Pending => if en { "Waiting for the first result" } else { "Ждём первый результат" }
+        .Timeout => if en { "We’ll check again in a few seconds" } else { "Скоро проверим ещё раз" }
+        .Error(_) => if en { "Measurement unavailable" } else { "Нет результата замера" }
+    }
+    let intro = if s.game != 0 && !s.running { ipv4(s.game) } else if state == .Stopped { if en { "A new check clears previous results" } else { "Новая проверка очистит историю" } } else { response }
+
+
+
+    let button = if s.running { if en { "Stop checking" } else { "Остановить" } } else if idle { if en { "Start checking" } else { "Начать проверку" } } else if en { "Start again" } else { "Начать заново" }
+    v.row("hero", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("intro", ui.Box { gap: 9.0, w: .Fill }) { mut v =>
+            v.text("title", title, heading)
+            let reading = typeface(mut v, ink, 18.0, ui.FACE_SEMIBOLD)
+            if !idle { v.text("subtitle", intro, if s.running { reading } else { muted }) }
+            v.rect("gap", ui.Box { h: .Fixed(5.0) })
+            v.row("buttons", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                control(mut v, "run", button, .Primary, light, .Toggle)
+                if idle { control(mut v, "speed", if en { "Speed test" } else { "Тест скорости" }, .Secondary, light, .Speed) } else { control(mut v, "mini", if s.mini == 1 { if en { "Hide widget" } else { "Скрыть виджет" } } else if s.mini < 0 { if en { "Retry widget" } else { "Повторить" } } else if en { "Widget" } else { "Виджет" }, .Secondary, light, .Mini) }
+            }
+        }
+        let summary_style = v.style(ui.Style { bg: .Some(wash(light)), radius: 12.0, pad: ui.Insets.xy(16.0, 12.0) })
+        let value_style = typeface(mut v, text_ink(light), 17.0, ui.FACE_SEMIBOLD)
+        v.col("snapshot", ui.Box { w: .Fixed(154.0), gap: 12.0, style: summary_style }) { mut v =>
+            if idle {
+                let mode = if s.local { "ICMP" } else if s.method == .Auto { if en { "Auto" } else { "Авто" } } else if s.method == .Https { "HTTPS" } else { "ICMP" }
+                metric(mut v, "target", if en { "Target" } else { "Цель" }, if s.local { "127.0.0.1" } else if en { "Internet" } else { "Интернет" }, muted, value_style)
+                metric(mut v, "mode", if en { "Mode" } else { "Режим" }, mode, muted, value_style)
+            } else {
+                let samples = summarize(s.history)
+                let unit = if en { "ms" } else { "мс" }
+                let avg = if samples.received == 0 { "—" } else { "${mean_ms(samples)} $unit" }
+                if only_errors(samples) {
+                    metric(mut v, "errors", if en { "Test errors" } else { "Ошибки замера" }, if en { "${samples.errors} of ${checks(samples)}" } else { "${samples.errors} из ${checks(samples)}" }, muted, value_style)
+                } else {
+                    metric(mut v, "avg", if en { "Average" } else { "В среднем" }, avg, muted, value_style)
+                    metric(mut v, "variation", if s.choice.https { if en { "Variation, ms" } else { "Разница, мс" } } else if en { "Jitter, ms" } else { "Джиттер, мс" }, jitter(samples), muted, value_style)
+                }
+            }
+        }
+    }
+    if idle {
+        v.col("guide", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            info_row(mut v, "link", 6, if en { "Network connection" } else { "Подключение к сети" }, if en { "Adapter, Wi-Fi signal and gateway" } else { "Адаптер, сигнал Wi-Fi и шлюз" }, light, label, muted, .Connection)
+            info_row(mut v, "interruptions", 1, if en { "Interruptions" } else { "Перебои" }, if en { "Periods with three or more missed replies" } else { "Периоды от трёх пропусков подряд" }, light, label, muted, .Events)
+            info_row(mut v, "notices", 3, if en { "Startup and alerts" } else { "Запуск и уведомления" }, if en { "Startup and interruption alerts" } else { "Автозапуск при входе в Windows, уведомления о сбоях" }, light, label, muted, .Preferences)
+        }
+        v.space()
+        v.row("notifications", ui.Box { align: .Center }) { mut v =>
+            let alerts = if s.alerts || s.recovery { if en { "Alerts on" } else { "Уведомления включены" } } else if en { "Alerts off" } else { "Уведомления выключены" }
+            control(mut v, "mini", if s.mini == 1 { if en { "Hide widget" } else { "Скрыть виджет" } } else if s.mini < 0 { if en { "Retry widget" } else { "Повторить" } } else if en { "Widget" } else { "Виджет" }, .Ghost, light, .Mini)
+            v.space()
+            v.text("status", if !s.tray_ready { if en { "Tray unavailable" } else { "Трей недоступен" } } else { alerts }, muted)
+            v.space()
+            if newer_version(s.releases) != 0 {
+                control(mut v, "update", if en { "New version" } else { "Новая версия" }, .Secondary, light, .Updates)
+            } else {
+                control(mut v, "edit", if en { "Customize" } else { "Настроить" }, .Secondary, light, .Settings)
+            }
+        }
+    } else {
+        let stats = summarize(s.history)
+        let total = stats.received + stats.missed + stats.errors
+        let caption = if stats.received > 0 && stats.errors == 0 { if en { "Timeouts  ${loss(stats)}" } else { "Тайм-ауты  ${loss(stats)}" } } else if total == 0 { if en { "Waiting for data" } else { "Ждём результаты" } } else if en { "Replies  ${stats.received} of $total" } else { "Ответы   ${stats.received} из $total" }
+        let show_issue = stats.received == 0 && total > 0
+        if show_issue {
+            v.col("diagnosis", ui.Box { style: panel, gap: 12.0, w: .Fill }) { mut v =>
+                v.text("cause", detail, label)
+                if cause != .None { v.text("action", suggestion(cause, en), normal) }
+                if !only_errors(stats) {
+                    v.text("counts", if en { "Timeouts ${stats.missed} · Errors ${stats.errors}" } else { "Тайм-ауты ${stats.missed} · Ошибки ${stats.errors}" }, muted)
+                }
+                control(mut v, "details", if en { "View details" } else { "Подробности" }, .Secondary, light, .Details)
+            }
+        } else {
+            v.col("graph", ui.Box { style: panel, gap: 10.0, w: .Fill }) { mut v =>
+                v.row("head", ui.Box { align: .Center }) { mut v =>
+                    v.text("name", if en { "Response time, ms" } else { "Время ответа, мс" }, label)
+                    v.space()
+                    v.text("summary", caption, muted)
+                }
+                if total > 0 {
+                    trend(s, mut v, width - 36.0, chart_h, muted)
+                } else {
+                    v.text("pending", if en { "Waiting for a reply…" } else { "Ожидание ответа…" }, muted)
+                }
+            }
+            let tip = typeface(mut v, ink, 14.0, ui.FACE_SEMIBOLD)
+            if cause != .None || state == .LocalReply || state == .Repeated || state == .Failed || s.game != 0 {
+                v.text("reason", detail, tip)
+                if s.game != 0 { v.text("gameTarget", if en { "Ping to ${ipv4(s.game)} may differ from in-game delay." } else { "Пинг до ${ipv4(s.game)} может отличаться от задержки в игре." }, normal) } else if cause != .None { v.text("action", suggestion(cause, en), normal) }
+            }
+        }
+        v.space()
+        v.row("links", ui.Box { gap: 6.0 }) { mut v =>
+            control(mut v, "log", if en { "All results" } else { "Все результаты" }, .Secondary, light, .Log)
+            control(mut v, "speed", if en { "Speed" } else { "Скорость" }, .Ghost, light, .Speed)
+            if !show_issue { control(mut v, "more", if en { "View details" } else { "Подробности" }, .Ghost, light, .Details) }
+            v.space()
+            if !s.local && s.game == 0 {
+                let score = quality(stats, s.choice.https)
+                let quality_label = if total < 5 { if en { "Quality  $total/5 checks" } else { "Замеров  $total/5" } } else if en { "Quality  $score" } else { "Качество  $score" }
+                if stats.errors == 0 { v.text("quality", quality_label, label) }
+            } else if s.notify_failed || !s.tray_ready {
+                v.text("failure", if en { "Alerts unavailable" } else { "Уведомления недоступны" }, muted)
+            }
+        }
+    }
+}
+
+priv fn snapshot_line(mut v: ui.View<Msg>, key: str, name: str, data: Snapshot, en: bool, accent: ui.StyleId, normal: ui.StyleId) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        let s = data.stats
+        if data.time == 0 || checks(s) == 0 {
+            v.text("empty", if en { "$name   ·   No checks yet" } else { "$name   ·   Нет замеров" }, normal)
+        } else {
+            let method = if data.site { "HTTPS" } else { "ICMP" }
+            let kind = adapter_name(data.adapter, en)
+            v.text("name", "$name   ·   $kind #${data.index}   ·   $method", accent)
+            v.text("time", stamp(data.time), normal)
+            v.text("stats", if en { "Average ${mean_ms(s)} ms   ·   Timeouts ${loss(s)}" } else { "В среднем ${mean_ms(s)} мс   ·   Без ответа ${loss(s)}" }, normal)
+            v.text("counts", if en { "Replies ${s.received}   ·   Missed ${s.missed}   ·   Errors ${s.errors}" } else { "Ответов ${s.received}   ·   Пропусков ${s.missed}   ·   Ошибок ${s.errors}" }, normal)
+        }
+    }
+}
+
+priv fn game_row(mut v: ui.View<Msg>, key: str, id: u32, target: Peer, en: bool, label: ui.StyleId, muted: ui.StyleId) {
+    v.col(key, ui.Box { gap: 3.0 }) { mut v =>
+        if id != 0 {
+            let title = if id >= 13 { "${game_title(id)} · ${service_label(id, false)}" } else { game_title(id) }
+            v.text("name", title, label)
+        }
+        v.text("reply", peer_status(target, en), if id == 0 { label } else { muted })
+    }
+}
+
+priv fn shortcut(mut v: ui.View<Msg>, key: str, button: str, action: str, accent: ui.StyleId, text: ui.StyleId) {
+    v.row(key, ui.Box { align: .Center }) { mut v =>
+        v.text_box("key", button, .Fixed(72.0), .Hug, accent)
+        v.text("action", action, text)
+    }
+}
+
+priv fn settings_view(s: State, mut v: ui.View<Msg>, normal: ui.StyleId, muted: ui.StyleId, panel: ui.StyleId) {
+    let en = s.en
+    v.col("personal", ui.Box { w: .Fill, gap: 14.0, style: panel }) { mut v =>
+        v.row("alerts", ui.Box { align: .Center }) { mut v =>
+            v.text("label", if s.pref_error { if en { "Settings unavailable" } else { "Ошибка сохранения" } } else if en { "Startup and alerts" } else { "Запуск и уведомления" }, normal)
+            v.space()
+            control(mut v, "open", if en { "Configure" } else { "Настроить" }, .Secondary, s.light, .Preferences)
+        }
+        v.row("display", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("label", if en { "Appearance and language" } else { "Оформление и язык" }, normal)
+            v.space()
+            control(mut v, "theme", if s.light { if en { "Dark theme" } else { "Тёмная тема" } } else if en { "Light theme" } else { "Светлая тема" }, .Secondary, s.light, .Theme)
+            control(mut v, "language", if en { "Русский" } else { "English" }, .Secondary, s.light, .Language)
+        }
+    }
+    v.col("advanced", ui.Box { w: .Fill, gap: 14.0, style: panel }) { mut v =>
+        v.text("where", if en { "What to check" } else { "Что проверять" }, normal)
+        v.row("goals", ui.Box { gap: 6.0 }) { mut v =>
+            option(mut v, "internet", if en { "Internet" } else { "Интернет" }, !s.local && !s.paired && s.game == 0, s.light, .Target(0))
+            option(mut v, "pair", if en { "Internet and gateway" } else { "Интернет и роутер" }, s.paired, s.light, .Target(2))
+            option(mut v, "local", if en { "This computer only" } else { "Только компьютер" }, s.local, s.light, .Target(1))
+        }
+        if s.game != 0 {
+            v.text("game", if en { "Game server · ${ipv4(s.game)}" } else { "Игровой сервер · ${ipv4(s.game)}" }, normal)
+        } else if !s.local {
+            v.text("method", if en { "Method · Auto is recommended for VPNs" } else { "Способ проверки · с VPN рекомендуем «Авто»" }, normal)
+            v.row("methods", ui.Box { gap: 6.0 }) { mut v =>
+                option(mut v, "auto", if en { "Auto" } else { "Авто" }, s.method == .Auto, s.light, .Protocol(.Auto))
+                option(mut v, "site", if en { "Website (HTTPS)" } else { "Сайт (HTTPS)" }, s.method == .Https, s.light, .Protocol(.Https))
+                option(mut v, "direct", if en { "Direct (ICMP)" } else { "Напрямую (ICMP)" }, s.method == .IcmpOnly, s.light, .Protocol(.IcmpOnly))
+            }
+        }
+        v.text("warning", if en { "Changing the target or method clears previous results." } else { "При смене цели или способа проверки история очистится." }, typeface(mut v, amber(s.light), 13.0, ui.FACE_MEDIUM))
+    }
+    v.space()
+    v.row("bottom", ui.Box { align: .Center }) { mut v =>
+        control(mut v, "back", if en { "Back to Home" } else { "На главную" }, .Primary, s.light, .Dashboard)
+        v.space()
+        control(mut v, "updates", if newer_version(s.releases) != 0 { if en { "New version" } else { "Новая версия" } } else if en { "Updates" } else { "Обновления" }, .Secondary, s.light, .Updates)
+        v.space()
+        control(mut v, "help", if en { "Keyboard shortcuts · F1" } else { "Клавиши · F1" }, .Secondary, s.light, .Help)
+    }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let en = s.en
+    let light = s.light
+    let width = v.width() - 238.0
+    let height = v.height()
+    let bg = tone(light, 0xffffff, 0x101827)
+    let root = v.style(ui.Style { bg: .Some(bg) })
+    let body = v.style(ui.Style { pad: ui.Insets.xy(30.0, 24.0) })
+    let panel = v.style(ui.Style { pad: ui.Insets.all(18.0), bg: .Some(wash(light)), radius: 12.0 })
+    let normal = typeface(mut v, text_ink(light), 14.0, ui.FACE_REGULAR)
+    let muted = typeface(mut v, secondary(light), 13.0, ui.FACE_REGULAR)
+    let brand = typeface(mut v, sea(light), 16.0, ui.FACE_SEMIBOLD)
+    let number = typeface(mut v, text_ink(light), 28.0, ui.FACE_SEMIBOLD)
+    let heading = typeface(mut v, text_ink(light), 26.0, ui.FACE_SEMIBOLD)
+    let stats = summarize(s.history)
+    let unit = if en { "ms" } else { "мс" }
+    let ping = match s.history.points[29] { .Reply(ms) => "$ms", _ => "—" }
+    v.row("window", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        rail(s, mut v)
+        v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: body }) { mut v =>
+            v.key(ui.KeyIn.F { n: 1u8 }, ui.Mods {}, Msg.Help)
+            v.key(ui.KeyIn.F { n: 2u8 }, ui.Mods {}, Msg.Dashboard)
+            v.key(ui.KeyIn.F { n: 3u8 }, ui.Mods {}, Msg.Log)
+            v.key(ui.KeyIn.F { n: 4u8 }, ui.Mods {}, Msg.Details)
+            v.key(ui.KeyIn.F { n: 5u8 }, ui.Mods {}, Msg.Connection)
+            v.key(ui.KeyIn.F { n: 6u8 }, ui.Mods {}, Msg.Settings)
+            v.key(ui.KeyIn.F { n: 7u8 }, ui.Mods {}, Msg.Games)
+            v.key(ui.KeyIn.F { n: 8u8 }, ui.Mods {}, Msg.Programs)
+            if s.page != 0 {
+                v.key(ui.KeyIn.Escape, ui.Mods {}, if s.page == 15 || s.page == 16 { Msg.Details } else if s.page == 17 { Msg.Catalog(s.slot) } else if s.page == 14 { Msg.EditGroup } else if s.page == 11 { Msg.Log } else if s.page == 5 { Msg.Events } else if s.page == 10 || s.page == 13 { Msg.Settings } else { Msg.Dashboard })
+                let title = if s.page == 15 { if en { "Compare connections" } else { "Сравнение подключений" } }
+                    else if s.page == 16 { if en { "Provider report" } else { "Отчёт для провайдера" } }
+                    else if s.page == 17 { if en { "Favorite servers" } else { "Избранные серверы" } }
+                    else if s.page == 14 { if en { "Choose a game" } else { "Выберите игру" } } else if s.page == 13 { if en { "Updates" } else { "Обновления" } }
+                    else if s.page == 11 { if en { "Internet history" } else { "История интернета" } }
+                    else if s.page == 12 { if en { "Speed test" } else { "Проверка скорости" } }
+                    else if s.page == 10 { if en { "Startup and alerts" } else { "Запуск и уведомления" } } else if s.page == 9 { if en { "Keyboard shortcuts" } else { "Управление с клавиатуры" } }
+                    else if s.page == 4 { if en { "Settings" } else { "Настройки" } }
+                    else if s.page == 7 { if en { "Game servers" } else { "Игровые серверы" } }
+                    else if s.page == 8 { if en { "Apps" } else { "Приложения" } }
+                    else if s.page == 6 { if en { "Network" } else { "Сеть" } }
+                    else if s.page == 3 { if en { "Connection details" } else { "Подробности" } }
+                    else if en { "History" } else { "История" }
+                v.text("pageTitle", title, heading)
+            }
+            if s.page == 0 {
+                home(s, mut v, normal, muted, panel, width)
+            } else if s.page == 13 {
+                let newer = newer_version(s.releases)
+                let name = release_name(newer)
+                v.col("updates", ui.Box { style: panel, w: .Fill, gap: 14.0 }) { mut v =>
+                    v.text("current", "NetPulse 02.20", brand)
+                    let message = if s.checking { if en { "Checking…" } else { "Проверяем…" } }
+                        else if newer != 0 { if en { "Found version $name" } else { "Найдена версия $name" } }
+                        else if s.releases.source == 2 { if en { "Check incomplete" } else { "Проверка не завершена" } }
+                        else if en { "No newer version found" } else { "Новых версий не найдено" }
+                    v.text("result", message, heading)
+                    v.text("where", if en { "Local search by filename in Downloads and the app folder." } else { "Ищем по имени файла в «Загрузках» и рядом с программой." }, normal)
+                    let source = if s.releases.source == 0 { if en { "No online source configured." } else { "Источник в интернете не подключён." } }
+                        else if s.releases.source == 1 { if en { "Online version checked." } else { "Версия в интернете проверена." } }
+                        else if en { "Could not complete the check." } else { "Не удалось завершить проверку." }
+                    if !s.checking { v.text("source", source, muted) }
+                    if newer != 0 {
+                        let local_file = s.releases.nearby == newer
+                        v.text("verify", if local_file { if en { "Local filename only. Verify the file before use." } else { "Найдено по имени. Проверьте файл перед установкой." } } else if en { "Reported by the configured online source." } else { "Версия указана в подключённом источнике." }, normal)
+                    }
+                    if !s.checking { control(mut v, "refresh", if en { "Check again" } else { "Проверить снова" }, .Primary, light, .RefreshVersion) }
+                }
+
+                control(mut v, "back", if en { "Settings" } else { "К настройкам" }, .Secondary, light, .Settings)
+            } else if s.page == 11 {
+                v.row("ranges", ui.Box { gap: 8.0 }) { mut v =>
+                    option(mut v, "today", if en { "Today" } else { "Сегодня" }, s.period == 1, light, .Period(1))
+                    option(mut v, "week", if en { "7 days" } else { "7 дней" }, s.period == 7, light, .Period(7))
+                    option(mut v, "month", if en { "30 days" } else { "30 дней" }, s.period == 30, light, .Period(30))
+                }
+                v.col("totals", ui.Box { style: panel, w: .Fill, gap: 14.0 }) { mut v =>
+                    let count = s.totals.replies + s.totals.misses
+                    if s.archive_error {
+                        v.text("problem", if en { "History may be incomplete." } else { "Не все данные удалось сохранить или прочитать." }, normal)
+                    }
+                    if s.totals.days == 0 {
+                        v.text("empty", if en { "No internet checks for this period." } else { "За этот период проверок интернета пока нет." }, normal)
+                    } else {
+                        let ratio = if count == 0 { "—" } else { "${(100 * s.totals.replies + count / 2) / count}%" }
+                        v.text("ratio", if en { "Replies  $ratio" } else { "Получено ответов  $ratio" }, heading)
+                        v.text("days", if en { "Days checked   ${s.totals.days}" } else { "Дней с проверками   ${s.totals.days}" }, normal)
+                        v.text("ok", if en { "Replies   ${s.totals.replies}" } else { "С ответом   ${s.totals.replies}" }, normal)
+                        v.text("lost", if en { "No reply   ${s.totals.misses}" } else { "Без ответа   ${s.totals.misses}" }, normal)
+                        v.text("errors", if en { "Check errors   ${s.totals.errors}" } else { "Ошибки проверки   ${s.totals.errors}" }, normal)
+                    }
+                    v.text("scope", if en { "Includes today. Excludes game and computer checks." } else { "Включая сегодня. Без проверок игр и компьютера." }, muted)
+                }
+                v.row("actions", ui.Box { gap: 10.0 }) { mut v =>
+                    control(mut v, "back", if en { "Current session" } else { "Текущий сеанс" }, .Secondary, light, .Log)
+                    control(mut v, "erase", if s.confirm { if en { "Confirm deletion" } else { "Подтвердить удаление" } } else if en { "Delete all 30 days" } else { "Удалить все 30 дней" }, .Ghost, light, .Erase)
+                }
+            } else if s.page == 12 {
+                v.col("rates", ui.Box { style: panel, w: .Fill, gap: 14.0 }) { mut v =>
+                    let down = rate_number(s.rate.down, en)
+                    let up = rate_number(s.rate.up, en)
+                    v.row("values", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                        metric(mut v, "down", if en { "Download, Mbps" } else { "Загрузка, Мбит/с" }, down, brand, number)
+                        metric(mut v, "up", if en { "Upload, Mbps" } else { "Отправка, Мбит/с" }, up, typeface(mut v, success(light), 16.0, ui.FACE_SEMIBOLD), number)
+                    }
+                    if s.rounds > 1 {
+                        let span = width - 36.0
+                        let peak: u32 = 1
+                        for i in 0..16u64 {
+                            if s.speeds[i].down > peak { peak = s.speeds[i].down }
+                            if s.speeds[i].up > peak { peak = s.speeds[i].up }
+                        }
+                        v.canvas("ratesPlot", ui.Size { w: span, h: 68.0 }) { mut c, _ =>
+                            let n = if s.rounds > 16 { 16u64 } else { s.rounds }
+                            let step = (span - 12.0) / (n - 1).to_f32()
+                            for k in 0..3u64 {
+                                let y = 5.0 + k.to_f32()*29.0
+                                segment(mut c, 0.0, y, span, y, stroke(secondary(light).with_alpha(0.2), 1.0))
+                            }
+                            for j in 0..2u64 {
+                                let color = if j == 0 { sea(light) } else { success(light) }
+                                let prev: f32 = -1.0
+                                for i in 0..16u64 {
+                                    let value = if j == 0 { s.speeds[i].down } else { s.speeds[i].up }
+                                    if value == 0 { prev = -1.0 } else {
+                                        let x = span - 6.0 - (15u64-i).to_f32()*step
+                                        let y = 63.0 - 58.0*value.to_f32()/peak.to_f32()
+                                        if prev >= 0.0 { segment(mut c, x-step, prev, x, y, stroke(color, 2.0)) }
+                                        dot(mut c, x, y, 6.0, color)
+                                        prev = y
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    v.text("cost", if en { "LibreSpeed · ~11.5 MB per test · 30 s between tests" } else { "LibreSpeed · ~11,5 МБ за замер · Пауза 30 с" }, normal)
+                    if s.running {
+                        control(mut v, "pauseMonitor", if en { "Stop monitoring" } else { "Остановить мониторинг" }, .Primary, light, .Toggle)
+                    } else if s.web_busy || s.flight.handle != 0 {
+                        v.text("wait", if en { "Finishing the last check…" } else { "Завершаем последний запрос…" }, normal)
+                    } else {
+                        if s.rate.error != 0 { v.text("error", if en { "Incomplete measurement" } else { "Не все данные получены" }, muted) }
+                        if s.measuring || s.repeating {
+                            let status = if s.cancelling { if en { "Stopping…" } else { "Останавливаем…" } }
+                                else if s.measuring && s.rounds > 0 { if en { "Testing again · Showing #${s.rounds}" } else { "Идёт замер · Показан результат №${s.rounds}" } }
+                                else if s.measuring { if en { "Test #${s.rounds + 1} in progress" } else { "Идёт замер №${s.rounds + 1}" } }
+                                else if en { "Test #${s.rounds} · Next in ${s.remaining} s" } else { "Замер №${s.rounds} · Следующий через ${s.remaining} с" }
+                            v.text("busy", status, brand)
+                            if !s.cancelling { control(mut v, "endRate", if en { "Stop" } else { "Остановить" }, .Primary, light, .RateStop) }
+                        } else {
+                            v.row("actions", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                                option(mut v, "once", if en { "Once" } else { "Разовый" }, !s.continuous, light, .RateMode(false))
+                                option(mut v, "repeat", if en { "Continuous" } else { "Непрерывно" }, s.continuous, light, .RateMode(true))
+                                v.space()
+                                control(mut v, "measure", if en { "Start test" } else { "Начать замер" }, .Primary, light, .Measure(s.continuous))
+
+                            }
+                        }
+                    }
+                }
+                control(mut v, "home", if en { "Back to Home" } else { "На главную" }, .Secondary, light, .Dashboard)
+            } else if s.page == 10 {
+                v.col("personal", ui.Box { style: panel, w: .Fill, gap: 12.0 }) { mut v =>
+                    v.text("start", if en { "Open NetPulse when I sign in" } else { "Открывать NetPulse при входе в Windows" }, normal)
+                    control(mut v, "startup", if s.startup == 1 { if en { "Disable startup" } else { "Отключить автозапуск" } } else if en { "Enable startup" } else { "Включить автозапуск" }, .Secondary, light, .Startup)
+                    v.text("hint", if s.startup < 0 { if en { "Check startup apps in Windows Settings." } else { "Проверьте автозагрузку в параметрах Windows." } } else if en { "Monitoring starts only when you choose Start." } else { "Проверка начнётся только по вашей команде." }, muted)
+                }
+                v.col("notify", ui.Box { style: panel, w: .Fill, gap: 12.0 }) { mut v =>
+                    v.text("when", if en { "Choose when to notify you" } else { "Когда показывать уведомления" }, normal)
+                    option(mut v, "loss", if s.alerts { if en { "Three missed replies · On" } else { "Три проверки без ответа · Вкл" } } else if en { "Three missed replies · Off" } else { "Три проверки без ответа · Выкл" }, s.alerts, light, .Alerts)
+                    option(mut v, "return", if s.recovery { if en { "Replies resumed · On" } else { "Ответы возобновились · Вкл" } } else if en { "Replies resumed · Off" } else { "Ответы возобновились · Выкл" }, s.recovery, light, .Recovery)
+                    if s.pref_error { v.text("status", if en { "Could not save settings" } else { "Не удалось сохранить настройки" }, muted) }
+                }
+                control(mut v, "back", if en { "Back to settings" } else { "К настройкам" }, .Primary, light, .Settings)
+            } else if s.page == 9 {
+                v.col("shortcuts", ui.Box { style: panel, w: .Fill, gap: 12.0 }) { mut v =>
+                    shortcut(mut v, "h1", "F1", if en { "Keyboard shortcuts" } else { "Открыть эту справку" }, brand, normal)
+                    shortcut(mut v, "h2", "F2", if en { "Home" } else { "Главная" }, brand, normal)
+                    shortcut(mut v, "h3", "F3", if en { "History and export" } else { "История и экспорт" }, brand, normal)
+                    shortcut(mut v, "h4", "F4", if en { "Connection details" } else { "Подробности проверки" }, brand, normal)
+                    shortcut(mut v, "h5", "F5", if en { "Wi-Fi, VPN and DNS" } else { "Сеть, Wi-Fi и VPN" }, brand, normal)
+                    shortcut(mut v, "h6", "F6", if en { "Settings" } else { "Настройки" }, brand, normal)
+                    shortcut(mut v, "h7", "F7", if en { "Game server" } else { "Игровой сервер" }, brand, normal)
+                    shortcut(mut v, "h8", "F8", if en { "Apps and traffic" } else { "Приложения и трафик" }, brand, normal)
+                    shortcut(mut v, "esc", "Esc", if en { "Home or back to interruptions" } else { "На главную или назад к перебоям" }, brand, normal)
+                }
+                v.text("tabGuide", if en { "Tab and Shift+Tab move between controls. Enter selects one." } else { "Tab и Shift+Tab — переход между кнопками. Enter — выбор." }, muted)
+                control(mut v, "homeBtn", if en { "Home" } else { "На главную" }, .Secondary, light, .Dashboard)
+            } else if s.page == 15 {
+                let current = if s.wait_second { Snapshot {} } else { snapshot(s) }
+                v.col("comparison", ui.Box { style: panel, w: .Fill, gap: 10.0 }) { mut v =>
+                    snapshot_line(mut v, "a", "A", s.baseline, en, brand, normal)
+                    snapshot_line(mut v, "b", if en { "B" } else { "Б" }, current, en, brand, normal)
+                    let verdict = if s.wait_second {
+                        if en { "A saved. Switch networks and restart monitoring." } else { "А сохранена. Смените сеть и перезапустите проверку." }
+                    } else if s.baseline.time == 0 && current.stats.received + current.stats.missed < 5 {
+                        if en { "Start monitoring. Wait for five checks to save A." } else { "Для сохранения А дождитесь пяти проверок интернета." }
+                    } else { compare_message(s.baseline, current, en) }
+                    v.text("verdict", verdict, muted)
+                }
+                v.text("limit", if en { "Last 30 checks per sample. Switch networks in Windows." } else { "До 30 замеров в серии. Переключайте сеть в Windows." }, muted)
+                v.row("choices", ui.Box { gap: 6.0 }) { mut v =>
+                    if s.wait_second {
+                        control(mut v, "toggle", if s.running { if en { "Stop" } else { "Остановить" } } else if en { "Start B" } else { "Начать Б" }, .Primary, light, .Toggle)
+                    } else if current.stats.received + current.stats.missed >= 5 && current.stats.errors == 0 {
+                        control(mut v, "pin", if en { "Save current as A" } else { "Сохранить как А" }, .Primary, light, .Baseline)
+                    }
+                    if s.baseline.time != 0 { control(mut v, "clear", if en { "Reset" } else { "Сбросить" }, .Secondary, light, .Forget) }
+                    control(mut v, "back", if en { "Details" } else { "Подробности" }, .Ghost, light, .Details)
+                }
+            } else if s.page == 16 {
+                let data = snapshot(s)
+                v.col("report", ui.Box { style: panel, w: .Fill, gap: 10.0 }) { mut v =>
+                    if checks(data.stats) == 0 {
+                        v.text("empty", if en { "No internet measurements yet" } else { "Пока нет замеров интернета" }, normal)
+                        control(mut v, "home", if en { "Go to Home" } else { "На главную" }, .Primary, light, .Dashboard)
+                    } else {
+                        snapshot_line(mut v, "target", "1.1.1.1", data, en, brand, normal)
+                        let gateway = summarize(s.gateway)
+                        let peak = if data.stats.received == 0 { "—" } else { "${data.stats.peak}" }
+                        v.text("peak", if en { "Maximum response: $peak ms" } else { "Максимальное время ответа: $peak мс" }, normal)
+                        if checks(gateway) > 0 {
+                            v.text("router", if en { "Gateway replies: ${gateway.received} of ${checks(gateway)}" } else { "Ответы роутера: ${gateway.received} из ${checks(gateway)}" }, normal)
+                        }
+
+                        control(mut v, "save", if en { "Save report (.txt)" } else { "Сохранить отчёт (.txt)" }, .Primary, light, .SaveText)
+                    }
+                }
+                let msg = if s.text_save == 1 { if en { "Report saved" } else { "Отчёт сохранён" } }
+                    else if s.text_save < 0 { if en { "Save failed" } else { "Не удалось сохранить" } }
+                    else { "" }
+                if s.text_save != 0 { v.text("note", msg, muted) }
+                control(mut v, "back", if en { "Details" } else { "Подробности" }, .Secondary, light, .Details)
+            } else if s.page == 17 {
+                v.col("stars", ui.Box { style: panel, w: .Fill, gap: 6.0 }) { mut v =>
+                    let any = false
+                    for i in 0..8u64 {
+                        if s.stars.ips[i] != 0 {
+                            any = true
+                            let ip = ipv4(s.stars.ips[i])
+                            control(mut v, "star$i", "${game_title(s.stars.ids[i])}   $ip", .Secondary, light, .UseStar(i))
+                        }
+                    }
+                    if !any { v.text("empty", if en { "Tap the star beside an address to save it." } else { "Нажмите звезду рядом с адресом, чтобы сохранить его." }, normal) }
+                }
+                control(mut v, "back", if en { "Catalog" } else { "К списку игр" }, .Secondary, light, .Catalog(s.slot))
+            } else if s.page == 14 {
+                v.field("searchGames", if en { "Search games" } else { "Поиск по названию игры" }, s.search, ui.FieldSpec { w: .Fill, h: .Fixed(40.0) }) { move value =>
+                    .SearchGame(move value)
+                }
+                v.row("regions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    option(mut v, "eu", if en { "Europe" } else { "Европа" }, !s.us, light, .GameRegion(false))
+                    option(mut v, "us", if en { "N. America" } else { "Сев. Америка" }, s.us, light, .GameRegion(true))
+                    if !s.running && !s.measuring { control(mut v, "stars", if en { "Favorites" } else { "Избранное" }, .Secondary, light, .StarList) }
+                    v.space()
+                    if s.running { control(mut v, "stop", if en { "Stop check" } else { "Остановить" }, .Secondary, light, .Toggle) }
+                    else if !s.measuring { control(mut v, "manual", if en { "Enter address" } else { "Ввести адрес" }, .Secondary, light, .EditGroup) }
+                }
+                v.col("list", ui.Box { style: panel, w: .Fill, gap: 6.0 }) { mut v =>
+                    let found: u32 = 0
+                    for id in 1..31u32 {
+                        if game_match(game_words(id), s.search) {
+                            if found / 4 == s.catalog_page {
+                                let location = service_label(id, s.us)
+                                if s.running || s.measuring { v.text("game$id", "${game_title(id)}   ·   $location", normal) }
+                                else { control(mut v, "pick$id", "${game_title(id)}   ·   $location", .Secondary, light, .PickGame(id)) }
+                            }
+                            found += 1
+                        }
+                    }
+                    if found > 4 {
+                        v.row("pager", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+                            if s.catalog_page != 0 { control(mut v, "prev", if en { "Back" } else { "Назад" }, .Ghost, light, .Browse(s.catalog_page - 1)) }
+                            v.text("number", "${s.catalog_page + 1} / ${(found + 3) / 4}", muted)
+                            if (s.catalog_page + 1)*4 < found { control(mut v, "next", if en { "Next" } else { "Далее" }, .Ghost, light, .Browse(s.catalog_page + 1)) }
+                        }
+                    }
+                    if found == 0 {
+                        v.text("empty", if en { "No matches. Try another name or enter an address." } else { "Игра не найдена. Попробуйте другое название или введите адрес." }, normal)
+                    }
+                }
+                if s.running || s.measuring { v.text("locked", if en { "Stop the current test to select a server." } else { "Для выбора сервера остановите текущую проверку." }, muted) } else if s.lookup_id != 0 {
+                    v.text("loading", if en { "Looking up the address…" } else { "Определяем адрес…" }, normal)
+                } else if s.game_error {
+                    v.text("failed", if en { "Address unavailable. Try again or enter it manually." } else { "Адрес не найден. Повторите выбор или введите его вручную." }, normal)
+                } else {
+                    v.text("note", if en { "Test endpoints can differ from your match server." } else { "API и Login — сервисы игры. Пинг в матче может отличаться." }, muted)
+                }
+            } else if s.page == 7 {
+                if s.game != 0 && (s.running || (!s.editing_group && s.primary.attempts != 0 && (s.active_first != 0 || s.backup.ip != 0 || s.another.ip != 0))) {
+                    v.col("group", ui.Box { style: panel, w: .Fill, gap: 9.0 }) { mut v =>
+                        v.text("labels", if en { "Address · Response · Replies / checks" } else { "Адрес · Время ответа · Ответы / проверки" }, muted)
+                        game_row(mut v, "first", s.active_first, s.primary, en, normal, muted)
+                        if s.backup.ip != 0 { game_row(mut v, "second", s.active_second, s.backup, en, normal, muted) }
+                        if s.another.ip != 0 { game_row(mut v, "third", s.active_third, s.another, en, normal, muted) }
+                        v.text("scope", if en { "Chart, history and alerts use the first server." } else { "График, история и уведомления — для первого сервера." }, muted)
+                        if s.running {
+                            control(mut v, "stop", if en { "Stop" } else { "Остановить проверку" }, .Secondary, light, .Toggle)
+                        } else {
+                            control(mut v, "edit", if en { "Edit servers" } else { "Изменить адреса" }, .Secondary, light, .EditGroup)
+                        }
+                    }
+                } else if s.running || s.measuring {
+                    v.text("wait", if en { "Finish the current test first." } else { "Сначала завершите текущую проверку." }, normal)
+                    if s.running { control(mut v, "stop", if en { "Stop" } else { "Остановить проверку" }, .Secondary, light, .Toggle) }
+                } else {
+                    v.col("server", ui.Box { style: panel, w: .Fill, gap: 9.0 }) { mut v =>
+                        v.text("address", if en { "Up to three IPv4 addresses without ports" } else { "До трёх IPv4-адресов без портов" }, brand)
+                        v.row("slot1", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                        v.field("ip", if en { "Primary server" } else { "Основной сервер" }, s.address, ui.FieldSpec { w: .Fill, h: .Fixed(38.0) }) { move value =>
+                            .GameEdit(move value)
+                        }
+                            let label = if s.first_name == 0 { if en { "Choose game" } else { "Выбрать игру" } } else { game_title(s.first_name) }
+                            control(mut v, "pick", label, .Secondary, light, .Catalog(1))
+                            let ip = server_ip(s.address)
+                            if ip != 0 { control(mut v, "star", if star_index(s.stars, ip) < 8 { "★" } else { "☆" }, .Secondary, light, .Star(1)) }
+                        }
+                        v.row("slot2", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                        v.field("second", if en { "Second server (optional)" } else { "Второй сервер (необязательно)" }, s.second, ui.FieldSpec { w: .Fill, h: .Fixed(38.0) }) { move value =>
+                            .Second(move value)
+                        }
+                            let label = if s.second_name == 0 { if en { "Choose game" } else { "Выбрать игру" } } else { game_title(s.second_name) }
+                            control(mut v, "pick", label, .Secondary, light, .Catalog(2))
+                            let ip = server_ip(s.second)
+                            if ip != 0 { control(mut v, "star", if star_index(s.stars, ip) < 8 { "★" } else { "☆" }, .Secondary, light, .Star(2)) }
+                        }
+                        v.row("slot3", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                        v.field("third", if en { "Third server (optional)" } else { "Третий сервер (необязательно)" }, s.third, ui.FieldSpec { w: .Fill, h: .Fixed(38.0) }) { move value =>
+                            .Third(move value)
+                        }
+                            let label = if s.third_name == 0 { if en { "Choose game" } else { "Выбрать игру" } } else { game_title(s.third_name) }
+                            control(mut v, "pick", label, .Secondary, light, .Catalog(3))
+                            let ip = server_ip(s.third)
+                            if ip != 0 { control(mut v, "star", if star_index(s.stars, ip) < 8 { "★" } else { "☆" }, .Secondary, light, .Star(3)) }
+                        }
+                        if s.invalid { v.text("invalid", if en { "Check the first address and remove duplicates." } else { "Проверьте адреса. Первый обязателен, повторы недопустимы." }, normal) }
+                        control(mut v, "gameStart", if en { "Start checking" } else { "Проверить сервер" }, .Primary, light, .GameStart)
+                        v.text("replace", if s.star_error { if en { "Cannot save. Limit: 8 favorites." } else { "Не удалось сохранить. В избранном до 8 адресов." } } else if en { "Starting clears the session." } else { "Запуск очистит прошлый сеанс." }, muted)
+                    }
+                }
+                let service = if s.running { s.active_first >= 13 || s.active_second >= 13 || s.active_third >= 13 }
+                    else { s.first_name >= 13 || s.second_name >= 13 || s.third_name >= 13 }
+                let warning = if service { if en { "Service endpoints do not measure match latency." } else { "Узел сервиса не показывает задержку в самом матче." } }
+                    else if en { "A server can block ping and still accept players." } else { "Сервер может не отвечать на пинг и при этом принимать игроков." }
+                v.text("filter", warning, muted)
+                if s.game != 0 {
+                    control(mut v, "reset", if en { "Switch to Internet" } else { "Вернуться к проверке интернета" }, .Secondary, light, .Target(0))
+                }
+            } else if s.page == 8 {
+                v.row("top", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                    option(mut v, "connections", if en { "Connections" } else { "Соединения" }, !s.usage, light, .AppsView(false))
+                    option(mut v, "traffic", if en { "Traffic" } else { "Трафик" }, s.usage, light, .AppsView(true))
+                    if s.usage { v.text("count", if en { "24 hours · MB" } else { "За 24 часа · МБ" }, muted) }
+
+
+
+
+                    v.space()
+                    let auto = if s.live_apps { if en { "Every 5 s · On" } else { "Раз в 5 с · Вкл" } } else if en { "Auto · Off" } else { "Авто · Выкл" }
+                    if !s.usage { control(mut v, "autoApps", auto, if s.live_apps { .Secondary } else { .Ghost }, light, .AppsAuto) }
+                    control(mut v, "reload", if en { "Refresh" } else { "Обновить" }, .Secondary, light, .Programs)
+                }
+                if s.usage {
+                    v.row("headers", ui.Box { align: .Center, w: .Fill, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) }) }) { mut v =>
+                        v.text_box("name", if en { "App" } else { "Программа" }, .Fill, .Hug, muted)
+                        v.text_box("rx", if en { "Received" } else { "Получено" }, .Fixed(95.0), .Hug, muted)
+                        v.text_box("tx", if en { "Sent" } else { "Отправлено" }, .Fixed(95.0), .Hug, muted)
+                        v.text_box("sum", if en { "Total" } else { "Всего" }, .Fixed(95.0), .Hug, muted)
+                    }
+                } else {
+                v.text("units", if en { "TCP · established connections      UDP · local endpoints" } else { "TCP · установленные соединения      UDP · локальные порты" }, muted)
+                }
+                if s.apps.total == 0 || s.apps.partial {
+                    v.text("status", if s.apps.busy { if en { "Reading…" } else { "Собираем данные…" } }
+                        else if s.apps.partial { if en { "Some data is unavailable." } else { "Часть данных недоступна." } }
+                        else if s.usage { if en { "No usage reported for this profile." } else { "Windows не вернула статистику для этого подключения." } }
+                        else if en { "No connections found." } else { "Нет подключений." }, muted)
+                }
+                for i in 0..6u64 {
+                    if i.to_u32() + s.apps.offset < s.apps.total {
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(wash(light)), pad: ui.Insets.xy(10.0, 0.0), radius: 8.0 }) }, |mut v| {
+                            let row = s.apps.rows[i]
+                            let name = if s.usage && row.len == 0 { if en { "Unattributed" } else { "Без названия" } } else { process_name(row) }
+                            v.text_box("app", name, .Fill, .Hug, normal)
+                            if s.usage {
+                                v.text_box("rx", mb(row.rx, en), .Fixed(95.0), .Hug, normal)
+                                v.text_box("tx", mb(row.tx, en), .Fixed(95.0), .Hug, normal)
+                                v.text_box("sum", mb(row.rx + row.tx, en), .Fixed(95.0), .Hug, normal)
+                            } else {
+                            v.text_box("pid", "PID ${row.pid}", .Fixed(100.0), .Hug, muted)
+                            v.text_box("tcp", "TCP  ${row.tcp}", .Fixed(78.0), .Hug, normal)
+                            v.text_box("udp", "UDP  ${row.udp}", .Fixed(78.0), .Hug, normal)
+                            }
+                        })
+                    }
+                }
+                v.row("pages", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    let order = if s.sort_column == 0 { if en { "Total" } else { "Всего" } }
+                    else if s.sort_column == 1 { if !s.usage { "TCP" } else if en { "Received" } else { "Получено" } }
+                    else if !s.usage { "UDP" } else if en { "Sent" } else { "Отправлено" }
+                    control(mut v, "sort", if en { "Sort ↓  $order" } else { "Сортировка ↓  $order" }, .Ghost, light, .SortApps)
+                    if s.apps.offset > 0 { control(mut v, "prev", if en { "Previous" } else { "Назад" }, .Secondary, light, .AppsBack) }
+                    v.space()
+                    if s.apps.offset + 6 < s.apps.total { control(mut v, "next", if en { "Next" } else { "Далее" }, .Secondary, light, .AppsNext) }
+                }
+                if s.usage { v.text("scope", if en { "Current network · Updates may be delayed" } else { "Текущая сеть · Данные обновляются с задержкой" }, muted) }
+            } else if s.page == 6 {
+                let compact = v.style(ui.Style { pad: ui.Insets.xy(18.0, 13.0), bg: .Some(wash(light)), radius: 12.0 })
+                v.col("routeCard", ui.Box { style: compact, w: .Fill, gap: 7.0 }) { mut v =>
+                    let name = if s.link.available {
+                        if s.adapter.kind != 0 && s.adapter.up == 0 { if en { "Connection inactive" } else { "Подключение неактивно" } }
+                        else if en { "Network route available" } else { "Маршрут к сети найден" }
+                    }
+                        else if en { "No route to 1.1.1.1" } else { "Нет маршрута к 1.1.1.1" }
+                    v.row("routeHead", ui.Box { align: .Center }) { mut v =>
+                        v.text("adapter", name, brand)
+                        v.space()
+                        if s.link.available {
+                            control(mut v, "routeInfo", if s.show_route { if en { "Hide" } else { "Скрыть" } } else if en { "Details" } else { "Детали" }, .Ghost, light, .RouteDetails)
+                        }
+                        control(mut v, "refresh", if en { "Refresh" } else { "Обновить" }, .Secondary, light, .Connection)
+                    }
+                    if s.link.available {
+                        let addr = ipv4(s.link.hop)
+                        let via = if s.link.hop == 0 { if en { "Direct route" } else { "Прямой маршрут" } }
+                            else if en { "Gateway  $addr" } else { "Шлюз  $addr" }
+                        let adapter = adapter_name(s.adapter, en)
+                        if s.show_route { v.text("target", "$adapter #${s.link.index}  ·  1.1.1.1  ·  $via", normal) }
+                        else { v.text("target", "$adapter  ·  $via", normal) }
+                        v.text("about", if s.adapter.kind != 0 && s.adapter.up == 0 {
+                            if en { "This adapter is not active. Check your connection." } else { "Адаптер не активен. Проверьте подключение." }
+                        } else { vpn_hint(s.adapter, s.radio.vpn == 1, s.split, en) }, muted)
+                    } else {
+                        v.text("offline", if en { "Check Wi-Fi or the cable, then refresh." } else { "Проверьте Wi-Fi или кабель и нажмите «Обновить»." }, normal)
+                    }
+                }
+                v.col("wifiCard", ui.Box { style: compact, w: .Fill, gap: 6.0 }) { mut v =>
+                    let weak = s.radio.wifi == 5 && s.radio.quality < 40
+                    let signal = typeface(mut v, if weak { amber(light) } else { sea(light) }, 17.0, ui.FACE_SEMIBOLD)
+                    v.text("quality", wireless_label(s.radio, en), signal)
+                    v.text("wifiTip", wireless_tip(s.radio, en), muted)
+                }
+                v.col("dnsCard", ui.Box { style: compact, w: .Fill, gap: 7.0 }) { mut v =>
+
+                    v.text("domain", if en { "Can Windows find the IP address of example.com?" } else { "Может ли Windows найти IP-адрес сайта example.com?" }, muted)
+                    if s.resolving {
+                        v.text("busy", if en { "Looking up the address…" } else { "Ищем адрес…" }, normal)
+                    } else {
+                        if s.resolved {
+                            v.text("answer", dns_message(s.lookup, en), normal)
+                            let help = if s.lookup.error == 0 {
+                                if en { "The name resolved. The site itself was not opened." } else { "Windows нашла адрес. Сам сайт мы не открывали." }
+                            } else if en { "Try another site. If it works, repeat this check later." } else { "Откройте другой сайт. Если он работает, повторите проверку позже." }
+                            v.text("dnsHelp", help, muted)
+                        }
+                        control(mut v, "resolve", if s.resolved { if en { "Check again" } else { "Проверить ещё раз" } }
+                            else if en { "Check DNS" } else { "Проверить DNS" }, .Primary, light, .Resolve)
+                    }
+                }
+            } else if s.page == 4 {
+                settings_view(s, mut v, normal, muted, panel)
+            } else if s.page == 5 {
+                v.col("review", ui.Box { gap: 14.0, w: .Fill, style: panel }) { mut v =>
+                    v.text("cause", if en { "Possible cause at the time" } else { "Возможная причина перебоя" }, brand)
+                    v.text("reason", reason(s.review, en), normal)
+                    v.text("step", if en { "If it happens again" } else { "Если это повторится" }, brand)
+                    v.text("suggestion", suggestion(s.review, en), normal)
+                }
+                control(mut v, "back", if en { "Back to interruptions" } else { "Вернуться к перебоям" }, .Secondary, s.light, .Events)
+            } else if s.page == 1 || s.page == 2 {
+                v.row("tabs", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    option(mut v, "period", if en { "Periods" } else { "Период" }, false, light, .Period(1))
+                    option(mut v, "all", if en { "Now" } else { "Сеанс" }, s.page == 1, s.light, .Log)
+                    option(mut v, "breaks", if en { "Interruptions" } else { "Перебои" }, s.page == 2, s.light, .Events)
+                    v.space()
+                    if s.page == 1 {
+                        control(mut v, "expand", if s.expanded { if en { "Less" } else { "Свернуть" } } else if en { "Show details" } else { "Детали" }, .Ghost, s.light, .Expand)
+                    }
+                    if csv_size(s.journal, s.page == 2) > 0 {
+                        control(mut v, "csv", if en { "Save CSV" } else { "CSV" }, .Secondary, s.light, .ExportCsv)
+                    }
+                    if s.journal.count > 0 {
+                        control(mut v, "clear", if en { "Clear" } else { "Очистить" }, .Ghost, s.light, .Clear)
+                    }
+                }
+                journal_view(s, mut v, normal, muted)
+            } else {
+                v.row("technical", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    if !s.local && s.game == 0 {
+                        control(mut v, "compare", if en { "Compare" } else { "Сравнить" }, .Secondary, light, .Compare)
+                        control(mut v, "report", if en { "Provider report" } else { "Отчёт провайдеру" }, .Secondary, light, .Provider)
+                    } else { v.text("destination", ipv4(destination(s)), normal) }
+                    v.space()
+                    control(mut v, "run", if s.running { if en { "Stop" } else { "Остановить" } } else if en { "Start checking" } else { "Начать проверку" }, .Secondary, s.light, .Toggle)
+                }
+                v.row("metrics", ui.Box { gap: 14.0 }) { mut v =>
+                    metric(mut v, "rtt", if s.choice.https { "HTTPS, $unit" } else if en { "ICMP ping, $unit" } else { "Пинг ICMP, $unit" }, ping, muted, number)
+                    metric(mut v, "jitter", if s.choice.https { if en { "Variation, $unit" } else { "Разница, $unit" } } else if en { "Jitter, $unit" } else { "Джиттер, $unit" }, jitter(stats), muted, number)
+                    metric(mut v, "loss", if en { "Timeouts" } else { "Тайм-ауты" }, loss(stats), muted, number)
+                }
+                v.col("times", ui.Box { style: panel, gap: 10.0, w: .Fill }) { mut v =>
+                    v.text("caption", if en { "Response time, ms  ·  Up to 30 checks" } else { "Время ответа, мс  ·  До 30 проб" }, brand)
+                    if stats.received + stats.missed + stats.errors == 0 {
+                        v.text("empty", if en { "No measurements" } else { "Нет замеров" }, muted)
+                    } else {
+                        trend(s, mut v, width - 36.0, 86.0 + (height - 532.0) * 0.6, muted)
+                    }
+                }
+                if s.paired {
+                    let addr = ipv4(s.hop)
+                    let gateway_stats = summarize(s.gateway)
+                    let rate = loss(gateway_stats)
+                    let value = match s.gateway.points[29] {
+                        .Reply(ms) => "$ms $unit"
+                        .Timeout => if en { "Timeout" } else { "Тайм-аут" }
+                        .Error(code) => "Win32 $code"
+                        .Pending => "—"
+                    }
+                    let label = if s.route_error != 0 { "GetBestRoute · ${s.route_error}" } else if s.direct {
+                        if en { "Direct route · no separate gateway" } else { "Прямой маршрут · отдельного шлюза нет" }
+                    } else if s.hop == 0 {
+                        if en { "Gateway unavailable" } else { "Шлюз не определён" }
+                    } else if en { "ICMP  $addr     $value     Timeouts  $rate" } else { "Шлюз ICMP  $addr     $value     Тайм-ауты  $rate" }
+                    v.text("gateway", label, normal)
+                }
+                v.text("status", note(s), normal)
+                let state_label = if s.journal.episodes.active {
+                    if en { "No reply yet" } else { "Ответа пока нет" }
+                } else if s.journal.episodes.recovered {
+                    if en { "Reply restored" } else { "Ответ получен снова" }
+                } else { "" }
+                let total = s.journal.episodes.total
+                v.text("episodes", if en { "Timeout episodes (3+)   $total      $state_label" } else { "Серии тайм-аутов (3+)   $total      $state_label" }, muted)
+
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Icmp, Tray, WebProbe, Network, Apps } {
+        let window = ui.Window.open(804.0, 544.0, "NetPulse   ·   02.20", ui.tokens.Theme.Light, ui.SurfaceMode.Standard {})
+        if !window.is_open() { return 2u8 }
+        defer window.close()
+        let _ = window.set_min_size(768.0, 532.0)
+        let scene = ui.Scene.new<Msg>(804.0, 544.0)
+        let state = State {}
+        restore_settings(mut state, Tray.settings(-1))
+        state.star_error = Tray.favorites(0, mut state.stars) == 0
+        state.checking = WebProbe.release_start() != 0
+        if !state.checking { state.releases.source = 2 }
+        sync_tray(mut state)
+        let _ = Tray.caption(if state.light { 1i32 } else { 0i32 })
+        window.run_with(mut scene, mut state, 5000u64, draw, on)
+        let _ = Tray.hud(0, c"")
+        0u8
+    }
+}
+
+
+
+
+
+
+
+
+

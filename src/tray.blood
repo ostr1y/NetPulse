@@ -1,0 +1,53 @@
+namespace netpulse
+
+pub extern service Tray {
+    fn caption(light: i32) -> i32 = "np_caption";
+    fn favorites(write: i32, mut data: Favorites) -> i32 = "np_favorites";
+    fn hud(action: i32, data: std.ffi.CStr) -> i32 = "np_hud";
+    fn clock() -> u64 = "np_clock";
+    fn calendar(action: i32, mut data: Totals) -> i32 = "np_calendar";
+    fn settings(value: i32) -> i32 = "np_settings";
+    fn startup(action: i32) -> i32 = "np_startup";
+    fn save_csv(data: std.ffi.CStr, events: i32) -> i32 = "np_save_csv";
+    fn save_result() -> i32 = "np_save_result";
+    fn hidden() -> i32 = "np_tray_hidden";
+    fn sync(running: i32, tip: std.ffi.CStr, open: std.ffi.CStr, quit: std.ffi.CStr) -> i32 = "np_tray_sync";
+    fn notify(warning: i32, message: std.ffi.CStr) -> i32 = "np_tray_notify";
+}
+
+@derive(Copy, Eq)
+pub enum Notice { Quiet, Lost, Restored }
+
+pub fn transition(before: bool, after: bool, enabled: bool) -> Notice {
+    if !enabled || before == after { return .Quiet }
+    if after { .Lost } else { .Restored }
+}
+
+pub fn sync_icon(running: bool, active: bool, en: bool) -> bool needs { Tray } {
+    let mode = if running { 1i32 } else { 0i32 }
+    if en {
+        let tip = if !running { c"NetPulse · Stopped" } else if active { c"NetPulse · No reply" } else { c"NetPulse · Monitoring" }
+        return Tray.sync(mode, tip, c"Open NetPulse", c"Exit") != 0
+    }
+    let tip = if !running { c"NetPulse · Остановлено" } else if active { c"NetPulse · Нет ответа" } else { c"NetPulse · Проверка идёт" }
+    Tray.sync(mode, tip, c"Открыть NetPulse", c"Выйти") != 0
+}
+
+pub fn send_notice(event: Notice, local: bool, en: bool) -> bool needs { Tray } {
+    match event {
+        .Quiet => true
+        .Lost => {
+            let body = if local {
+                if en { c"This computer missed three checks in a row." } else { c"Компьютер три раза подряд не ответил на проверку." }
+            } else if en { c"No reply after three checks. Check your connection." } else { c"Три проверки подряд остались без ответа. Проверьте подключение." }
+            Tray.notify(1, body) != 0
+        }
+        .Restored => {
+            let body = if local {
+                if en { c"This computer is responding again." } else { c"Компьютер снова отвечает." }
+            } else if en { c"The test server is responding again." } else { c"Проверочный сервер снова отвечает." }
+            Tray.notify(0, body) != 0
+        }
+    }
+}
+

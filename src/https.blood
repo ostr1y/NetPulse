@@ -1,0 +1,38 @@
+namespace netpulse
+
+@derive(Copy, Eq)
+pub enum Method { Auto, Https, IcmpOnly }
+
+@derive(Copy)
+@repr(C)
+pub struct HeadResult {
+    pub error: u32 = 0
+    pub ms: u32 = 0
+    pub status: u32 = 0
+}
+
+pub extern service WebProbe {
+    fn release_start() -> i32 = "np_release_start";
+    fn release_poll(mut data: ReleaseInfo) -> i32 = "np_release_poll";
+    fn rate_cancel() -> i32 = "np_rate_cancel";
+    fn rate_start() -> i32 = "np_rate_start";
+    fn rate_poll(mut data: Rate) -> i32 = "np_rate_poll";
+    fn start() -> u32 = "np_head_start";
+    fn poll(mut result: HeadResult) -> u32 = "np_head_poll";
+}
+
+pub fn head_sample(result: HeadResult) -> Sample {
+    if result.error == 12002 { return .Timeout }
+    if result.error != 0 { return .Error(result.error) }
+    if result.status < 100 || result.status > 599 { return .Error(12152) }
+    .Reply(result.ms)
+}
+
+pub fn try_https(method: Method, local: bool, sample: Sample) -> bool {
+    if local || method != .Auto { return false }
+    match sample {
+        .Timeout => true
+        .Error(_) => true
+        _ => false
+    }
+}

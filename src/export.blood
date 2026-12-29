@@ -1,0 +1,130 @@
+namespace netpulse
+
+pub fn csv_size(j: Journal, events: bool) -> u64 {
+    if events { return if j.episodes.total > 6 { 6u64 } else { j.episodes.total } }
+    if j.count > 120 { 120u64 } else { j.count }
+}
+
+priv fn sample_fields(value: Sample, en: bool) -> str {
+    match value {
+        .Pending => ";;"
+        .Timeout => if en { "No reply;;" } else { "Нет ответа;;" }
+        .Error(code) => if en { "Error;;$code" } else { "Ошибка;;$code" }
+        .Reply(ms) => if en { "Reply;$ms;" } else { "Ответ;$ms;" }
+    }
+}
+
+pub fn csv_reading(row: Reading, en: bool) -> str {
+    let protocol = if row.https { "HTTPS" } else { "ICMP" }
+    let primary = sample_fields(row.primary, en)
+    let gateway = sample_fields(row.gateway, en)
+    "${row.at};$protocol;$primary;$gateway"
+}
+
+pub fn csv_incident(item: Incident, running: bool, en: bool) -> str {
+    let end = if item.closed { "${item.stop}" } else { "" }
+    let state = if item.interrupted { if en { "Monitoring paused" } else { "Пауза в проверке" } }
+        else if item.closed { if en { "Recovered" } else { "Ответы возобновились" } }
+        else if running { if en { "Ongoing" } else { "Продолжается" } }
+        else if en { "Monitoring stopped" } else { "Проверка остановлена" }
+    let why = reason(item.cause, en)
+    let step = suggestion(item.cause, en)
+    "${item.start};$end;${item.misses};$state;$why;$step"
+}
+
+pub fn export_rows(j: Journal, events: bool, running: bool, target: str, en: bool) -> i32 needs { Tray, std.mem.Arena } {
+    let n = csv_size(j, events)
+    if n == 0 { return 0i32 }
+
+    let header = if events {
+        if en { "Target;Start (s);End (s);Missed;Status;Possible cause;Suggestion" }
+        else { "Цель;Начало (с);Конец (с);Без ответа;Состояние;Возможная причина;Что делать" }
+    } else if en { "Target;Elapsed (s);Method;Status;Response (ms);Error;Gateway;Gateway (ms);Gateway error" }
+    else { "Цель;От начала (с);Способ;Результат;Время (мс);Код ошибки;Роутер;Роутер (мс);Ошибка роутера" }
+    let data = "$header\r\n"
+    for i in 0..n {
+        let age = n - i - 1
+        let line = if events { csv_incident(j.incidents[age], running, en) } else { csv_reading(recent(j, age), en) }
+        data = "$data$target;$line\r\n"
+    }
+    let csv: std.ffi.CStr = try { std.ffi.CStr.from_str(data)? } catch {
+        std.Malformed { .. } => return -1i32
+    }
+    Tray.save_csv(csv, if events { 1i32 } else { 0i32 })
+}
+
+
+@derive(Copy)
+pub struct Snapshot {
+    pub stats: Stats = Stats {}
+    pub adapter: Adapter = Adapter {}
+    pub index: u32 = 0
+    pub site: bool = false
+    pub time: u64 = 0
+    pub span: u64 = 0
+}
+
+pub fn checks(s: Stats) -> u64 { s.received + s.missed + s.errors }
+
+pub fn mean_ms(s: Stats) -> str {
+    if s.received == 0 { return "—" }
+    "${(s.sum + s.received / 2) / s.received}"
+}
+
+priv fn two(n: u64) -> str { "${n/10}${n%10}" }
+
+pub fn stamp(n: u64) -> str {
+    if n == 0 { return "—" }
+    "${two(n/10000%100)}.${two(n/1000000%100)}.${n/100000000}  ${two(n/100%100)}:${two(n%100)}"
+}
+
+pub fn comparable(a: Snapshot, b: Snapshot) -> bool {
+    a.site == b.site && a.stats.received + a.stats.missed >= 5 && b.stats.received + b.stats.missed >= 5 &&
+        a.stats.errors == 0 && b.stats.errors == 0
+}
+
+pub fn compare_message(a: Snapshot, b: Snapshot, en: bool) -> str {
+    if a.time == 0 { return if en { "Save A, switch networks, then start a new check." } else { "Сохраните А, смените сеть и начните новую проверку." } }
+    if a.site != b.site { return if en { "Use the same method for both checks." } else { "Для сравнения выберите одинаковый способ проверки." } }
+    if !comparable(a,b) { return if en { "Need five checks per network without errors." } else { "Нужно по пять проверок без ошибок измерения." } }
+    let left = a.stats.missed * (b.stats.received + b.stats.missed)
+    let right = b.stats.missed * (a.stats.received + a.stats.missed)
+    if left != right {
+        if left < right { return if en { "A missed fewer replies proportionally." } else { "У А меньше доля пропущенных ответов." } }
+        return if en { "B missed fewer replies proportionally." } else { "У Б меньше доля пропущенных ответов." }
+    }
+    if a.stats.received == 0 { return if en { "Neither check got replies." } else { "В обоих случаях нет ответов." } }
+    let first = (a.stats.sum + a.stats.received / 2) / a.stats.received
+    let second = (b.stats.sum + b.stats.received / 2) / b.stats.received
+    if first == second { return if en { "Similar results." } else { "Результаты сопоставимы." } }
+    let gap = if first > second { first - second } else { second - first }
+    if first < second { return if en { "A was faster by $gap ms on average." } else { "У А ответ в среднем быстрее на $gap мс." } }
+    if en { "B was faster by $gap ms on average." } else { "У Б ответ в среднем быстрее на $gap мс." }
+}
+
+pub fn provider_text(snap: Snapshot, router: Stats, en: bool) -> str {
+    let s = snap.stats
+    let method = if snap.site { "HTTPS HEAD" } else { "ICMP Echo" }
+    let peak = if s.received == 0 { "—" } else { "${s.peak}" }
+    let kind = adapter_name(snap.adapter, en)
+    let date = stamp(snap.time)
+    let head = if en { "NetPulse | Internet connection report\r\nLast check (local time): $date\r\nConnection: $kind" }
+        else { "NetPulse | Отчёт о проверке интернета\r\nПоследняя проверка (местное время): $date\r\nПодключение: $kind" }
+    let body = if en { "Recent checks: ${checks(s)}. Replies: ${s.received}. Timeouts: ${s.missed}. Errors: ${s.errors}.\r\nTimeout rate: ${loss(s)}. Average response: ${mean_ms(s)} ms. Maximum: $peak ms." }
+        else { "Последних проверок: ${checks(s)}. Ответов: ${s.received}. Без ответа: ${s.missed}. Ошибок: ${s.errors}.\r\nДоля пропусков: ${loss(s)}. Среднее время ответа: ${mean_ms(s)} мс. Максимум: $peak мс." }
+    let hop = if checks(router) == 0 { "" } else if en { "\r\nGateway: ${router.received} replies, ${router.missed} timeouts, ${router.errors} errors." }
+        else { "\r\nРоутер: ответов ${router.received}, без ответа ${router.missed}, ошибок ${router.errors}." }
+    let end = if en { "Please check the connection and route." }
+        else { "Прошу проверить соединение и маршрут." }
+    let interval = if en { "Time between first and last response or failure: ${snap.span} s" } else { "Интервал от первого результата до последнего: ${snap.span} с" }
+    "$head\r\n1.1.1.1 · $method\r\n$interval\r\n$body$hop\r\n$end\r\n"
+}
+
+pub fn save_provider(snapshot: Snapshot, router: Stats, en: bool) -> i32 needs { Tray, std.mem.Arena } {
+    if checks(snapshot.stats) == 0 { return -1i32 }
+    let data = provider_text(snapshot, router, en)
+    let txt: std.ffi.CStr = try { std.ffi.CStr.from_str(data)? } catch {
+        std.Malformed { .. } => return -1i32
+    }
+    Tray.save_csv(txt, 2)
+}

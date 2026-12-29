@@ -1,0 +1,590 @@
+namespace netpulse
+
+test "csv separates missing replies errors and zero" {
+    assert csv_reading(Reading { at: 9, primary: .Reply(0), gateway: .Timeout }, true) == "9;ICMP;Reply;0;;No reply;;"
+    assert csv_reading(Reading { https: true, primary: .Error(5) }, true) == "0;HTTPS;Error;;5;;;"
+}
+
+test "csv retains only stored rows and never invents recovery" {
+    let j = Journal { count: 125, episodes: Episodes { total: 8 } }
+    assert csv_size(j, false) == 120
+    assert csv_size(j, true) == 6
+    assert csv_incident(Incident { start: 5, misses: 3 }, false, true) == "5;;3;Monitoring stopped;;"
+}
+
+test "background needs five replies including zero latency" {
+    let w = Window {}
+    for i in 0..4u64 { record(mut w, .Reply(10)) }
+    assert !steady_background(w, .None)
+    record(mut w, .Reply(0))
+    assert steady_background(w, .None)
+    assert steady_background(w, .Filtered)
+    assert !steady_background(w, .Slow)
+    assert !steady_background(w, .Server)
+}
+
+test "background resumes regular cadence until five more replies" {
+    let w = Window {}
+    for i in 0..5u64 { record(mut w, .Reply(8)) }
+    record(mut w, .Timeout)
+    for i in 0..4u64 { record(mut w, .Reply(9)) }
+    assert !steady_background(w, .None)
+    record(mut w, .Reply(9))
+    assert steady_background(w, .None)
+    record(mut w, .Error(5))
+    assert !steady_background(w, .None)
+}
+
+test "empty window and API errors do not imply loss" {
+    let w = Window {}
+    assert loss(summarize(w)) == "—"
+    record(mut w, classify(5, 200))
+    assert summarize(w).errors == 1
+    assert loss(summarize(w)) == "—"
+}
+
+test "zero milliseconds is a valid answer" {
+    let w = Window {}
+    record(mut w, classify(0, 0))
+    assert loss(summarize(w)) == "0.0 %"
+    assert jitter(summarize(w)) == "—"
+}
+
+test "jitter uses adjacent responses only" {
+    let w = Window {}
+    record(mut w, .Reply(20))
+    record(mut w, .Reply(10))
+    record(mut w, classify(11010, 0))
+    record(mut w, .Reply(100))
+    record(mut w, .Reply(103))
+    assert jitter(summarize(w)) == "6.5"
+    assert loss(summarize(w)) == "20.0 %"
+}
+
+test "window evicts stale timeouts" {
+    let w = Window {}
+    record(mut w, .Timeout)
+    assert loss(summarize(w)) == "100.0 %"
+    for i in 0..30u32 { record(mut w, .Reply(i)) }
+    assert summarize(w).received == 30
+    assert summarize(w).peak == 29
+    assert loss(summarize(w)) == "0.0 %"
+}
+
+test "failed sends cannot fabricate a zero latency reply" {
+    assert send_failure(0) == Sample.Error(0)
+    assert send_failure(11010) == Sample.Timeout
+    assert send_failure(5) == Sample.Error(5)
+    assert classify(0, 0) == Sample.Reply(0)
+}
+
+test "unreachable host separates pairs without adding a timeout" {
+    let w = Window {}
+    record(mut w, .Reply(4))
+    record(mut w, classify(11003, 999))
+    record(mut w, .Reply(19))
+    record(mut w, .Timeout)
+    let s = summarize(w)
+    assert s.errors == 1
+    assert s.missed == 1
+    assert s.received == 2
+    assert s.peak == 19
+    assert s.pairs == 0
+    assert loss(s) == "33.3 %"
+}
+
+test "expired peak and first pair leave the window together" {
+    let w = Window {}
+    record(mut w, .Reply(400))
+    for i in 0..30u32 { record(mut w, .Reply(12 + i % 2)) }
+    let s = summarize(w)
+    assert s.peak == 13
+    assert s.pairs == 29
+    assert jitter(s) == "1.0"
+}
+
+test "network byte order and on-link exclusions" {
+    assert ipv4(0x0101a8c0) == "192.168.1.1"
+    assert usable_hop(0x0101a8c0)
+    assert !usable_hop(0)
+    assert !usable_hop(0x01010101)
+    assert !usable_hop(0xffffffff)
+}
+
+test "paired results never infer failure from an API error" {
+    assert compare_pair(.Reply(1), .Timeout) == Verdict.OutsideSilent
+    assert compare_pair(.Timeout, .Reply(4)) == Verdict.HopSilent
+    assert compare_pair(.Reply(1), .Reply(4)) == Verdict.Both
+    assert compare_pair(.Timeout, .Timeout) == Verdict.Silent
+    assert compare_pair(.Error(5), .Timeout) == Verdict.Unknown
+    assert compare_pair(.Pending, .Reply(1)) == Verdict.Unknown
+}
+
+test "episode threshold, error gap, recovery and recurrence" {
+    let e = Episodes {}
+    observe(mut e, .Timeout)
+    observe(mut e, .Error(5))
+    observe(mut e, .Timeout)
+    observe(mut e, .Timeout)
+    assert !e.active
+    observe(mut e, .Timeout)
+    assert e.active && e.total == 1
+    observe(mut e, .Error(5))
+    assert !e.recovered && e.active
+    for _i in 0..4u32 { observe(mut e, .Timeout) }
+    assert e.total == 1
+    observe(mut e, .Reply(0))
+    assert e.recovered && !e.active
+    for _i in 0..3u32 { observe(mut e, .Timeout) }
+    assert !e.recovered && e.total == 2
+}
+
+test "paired readings wrap and expire together" {
+    let j = Journal {}
+    for i in 0..125u64 { append_reading(mut j, i, .Timeout, .Reply(4)) }
+    assert recent(j, 0).at == 124
+    assert recent(j, 119).at == 5
+    assert recent(j, 119).gateway == Sample.Reply(4)
+    assert recent(j, 120).primary == Sample.Pending
+    assert j.incidents[0].start == 0
+    assert j.incidents[0].misses == 125
+    assert elapsed(65) == "1:05"
+}
+
+test "incident starts with first timeout and ends only on reply" {
+    let j = Journal {}
+    for i in 1..4u64 { append_reading(mut j, i, .Timeout, .Pending) }
+    append_reading(mut j, 4, .Error(5), .Pending)
+    assert !j.incidents[0].closed
+    append_reading(mut j, 5, .Reply(0), .Pending)
+    assert j.incidents[0].closed
+    assert j.incidents[0].start == 1
+    assert j.incidents[0].stop == 5
+    assert j.incidents[0].misses == 3
+}
+
+test "six latest incidents and session reset" {
+    let j = Journal {}
+    for i in 0..8u64 {
+        for k in 0..3u64 { append_reading(mut j, i * 4 + k, .Timeout, .Pending) }
+        append_reading(mut j, i * 4 + 3, .Reply(8), .Pending)
+    }
+    assert j.episodes.total == 8
+    assert j.incidents[0].start == 28
+    assert j.incidents[5].start == 8
+    j = Journal {}
+    assert j.count == 0 && j.episodes.total == 0
+    assert recent(j, 0).primary == Sample.Pending
+}
+
+test "alerts fire only on active state changes while enabled" {
+    assert transition(false, false, true) == Notice.Quiet
+    assert transition(false, true, true) == Notice.Lost
+    assert transition(true, true, true) == Notice.Quiet
+    assert transition(true, false, true) == Notice.Restored
+    assert transition(false, true, false) == Notice.Quiet
+    assert transition(true, false, false) == Notice.Quiet
+}
+
+
+priv fn append_reading(mut j: Journal, at: u64, primary: Sample, gateway: Sample) {
+    append_probe(mut j, at, primary, gateway, false)
+}
+
+test "fallback only for unsuccessful external auto probes" {
+    assert try_https(.Auto, false, .Timeout)
+    assert try_https(.Auto, false, .Error(5))
+    assert !try_https(.Auto, true, .Timeout)
+    assert !try_https(.Auto, false, .Reply(2))
+    assert !try_https(.Auto, false, .Pending)
+    assert !try_https(.IcmpOnly, false, .Timeout)
+    assert !try_https(.Https, false, .Timeout)
+}
+
+test "HTTPS requires actual headers and preserves Windows errors" {
+    assert head_sample(HeadResult { status: 301, ms: 426 }) == Sample.Reply(426)
+    assert head_sample(HeadResult { error: 12002 }) == Sample.Timeout
+    assert head_sample(HeadResult { error: 12175 }) == Sample.Error(12175)
+    assert head_sample(HeadResult {}) == Sample.Error(12152)
+}
+
+test "protocol is preserved per reading" {
+    let j = Journal {}
+    append_probe(mut j, 1, .Reply(3), .Pending, false)
+    append_probe(mut j, 3, .Reply(506), .Pending, true)
+    assert recent(j, 0).https
+    assert !recent(j, 1).https
+}
+test "VPN on then off switches automatically without a session restart" {
+    let choice = Selection {}
+    assert start_icmp(mut choice, .Auto, 0)
+    assert try_https(.Auto, false, .Timeout)
+    web_completed(mut choice, .Reply(105), 500)
+    assert choice.https
+    assert !start_icmp(mut choice, .Auto, 2500)
+    web_completed(mut choice, .Reply(102), 2700)
+    assert !start_icmp(mut choice, .Auto, 10499)
+    assert start_icmp(mut choice, .Auto, 10500)
+    assert choice.checking
+    assert accept_recheck(mut choice, .Reply(24), 10524)
+    assert !choice.https && !choice.checking
+    assert start_icmp(mut choice, .Auto, 12524)
+}
+
+test "blocked ICMP recheck retains HTTPS and does not count a loss" {
+    let choice = Selection { https: true }
+    let log = Journal {}
+    for i in 0..4u64 {
+        let now = i * 12000
+        assert start_icmp(mut choice, .Auto, now)
+        assert !accept_recheck(mut choice, .Timeout, now + 400)
+        assert choice.https && !choice.checking
+        let result = Sample.Reply(88)
+        web_completed(mut choice, result, now + 488)
+        append_probe(mut log, i, result, .Pending, choice.https)
+        assert !start_icmp(mut choice, .Auto, now + 2500)
+    }
+    assert log.count == 4 && log.episodes.total == 0
+    assert recent(log, 0).https
+}
+
+test "route identity ignores age but detects tunnel, prefix and gateway changes" {
+    let direct = path_key(Route { index: 3, hop: 1 }, 0)
+    assert direct == path_key(Route { index: 3, hop: 1, age: 80 }, 0)
+    assert direct != path_key(Route { index: 67, hop: 1 }, 0)
+    assert direct != path_key(Route { index: 3, hop: 2 }, 0)
+    assert direct != path_key(Route { index: 3, hop: 1, mask: 128 }, 0)
+    assert direct != path_key(Route {}, 1231)
+}
+
+test "forced HTTPS stays pinned and failures accelerate auto recovery" {
+    let choice = Selection { https: true, retry_at: 20000 }
+    web_completed(mut choice, .Error(12029), 100)
+    assert !start_icmp(mut choice, .Https, 21000)
+    assert start_icmp(mut choice, .Auto, 2100)
+    assert !accept_recheck(mut choice, .Error(5), 2200)
+    assert choice.https
+    assert !start_icmp(mut choice, .Auto, 2300)
+    let initial = Selection {}
+    web_completed(mut initial, .Timeout, 100)
+    assert !initial.https
+}
+
+test "home distinguishes initial, running and stopped checks" {
+    let j = Journal {}
+    assert overview(false, false, j, .Pending) == Summary.Ready
+    assert overview(true, false, j, .Pending) == Summary.Waiting
+    append_probe(mut j, 1, .Reply(2), .Pending, false)
+    assert overview(true, true, j, .Reply(2)) == Summary.LocalReply
+    assert overview(true, false, j, .Reply(2)) == Summary.Answered
+    assert overview(false, false, j, .Reply(2)) == Summary.Stopped
+}
+
+test "home distinguishes single and repeated misses from failures" {
+    let j = Journal {}
+    append_probe(mut j, 1, .Timeout, .Pending, true)
+    assert overview(true, false, j, .Timeout) == Summary.Miss
+    append_probe(mut j, 2, .Timeout, .Pending, true)
+    append_probe(mut j, 3, .Timeout, .Pending, true)
+    assert overview(true, false, j, .Timeout) == Summary.Repeated
+    assert overview(true, false, j, .Error(5)) == Summary.Failed
+    append_probe(mut j, 4, .Reply(87), .Pending, true)
+    assert overview(true, false, j, .Reply(87)) == Summary.Recovered
+}
+
+test "isolated and repeated misses use only the latest gateway evidence" {
+    let w = Window {}
+    let g = Window {}
+    record(mut g, .Reply(1))
+    record(mut w, .Timeout)
+    assert diagnose(w, g, Evidence {}) == Cause.None
+    assert diagnose(w, g, Evidence { method: .IcmpOnly }) == Cause.DirectOnly
+    record(mut w, .Timeout)
+    record(mut w, .Timeout)
+    assert diagnose(w, g, Evidence {}) == Cause.Beyond
+    record(mut g, .Timeout)
+    assert diagnose(w, g, Evidence {}) == Cause.Gateway
+    record(mut g, .Error(5))
+    assert diagnose(w, g, Evidence {}) == Cause.Unclear
+    assert diagnose(w, Window {}, Evidence {}) == Cause.Unclear
+}
+
+test "local checks and specific Windows errors take priority over reachability guesses" {
+    let w = Window {}
+    let g = Window {}
+    assert diagnose(w, g, Evidence { route_error: 1231 }) == Cause.None
+    record(mut w, .Timeout)
+    assert diagnose(w, g, Evidence { local: true, route_error: 1231 }) == Cause.Local
+    assert diagnose(w, g, Evidence { route_error: 1231 }) == Cause.NoRoute
+    assert diagnose(w, g, Evidence { failed_web: .Error(12175) }) == Cause.Secure
+    record(mut w, .Error(5))
+    assert diagnose(w, g, Evidence {}) == Cause.Denied
+    record(mut w, .Error(87))
+    assert diagnose(w, g, Evidence {}) == Cause.ProbeError
+    record(mut w, .Reply(0))
+    assert diagnose(w, g, Evidence { local: true }) == Cause.None
+    assert diagnose(w, g, Evidence { route_error: 1168, failed_web: .Error(12175) }) == Cause.None
+}
+
+test "HTTPS fallback distinguishes a server error from recovery and normal operation" {
+    let w = Window {}
+    let g = Window {}
+    record(mut w, .Reply(105))
+    assert diagnose(w, g, Evidence { https: true, status: 301 }) == Cause.Filtered
+    assert diagnose(w, g, Evidence { https: true, method: .Https, status: 301 }) == Cause.None
+    assert diagnose(w, g, Evidence { https: true, status: 200, recovered: true }) == Cause.Recovered
+    assert diagnose(w, g, Evidence { https: true, status: 503, recovered: true }) == Cause.Server
+    assert diagnose(w, g, Evidence { https: true, status: 429 }) == Cause.Server
+}
+
+test "slow replies require three consecutive samples at the relevant threshold" {
+    let w = Window {}
+    let g = Window {}
+    let web = Evidence { https: true, method: .Https }
+    for i in 0..2u64 { record(mut w, .Reply(250)) }
+    assert diagnose(w, g, Evidence {}) == Cause.None
+    record(mut w, .Reply(250))
+    assert diagnose(w, g, Evidence {}) == Cause.Slow
+    assert diagnose(w, g, web) == Cause.None
+    for i in 0..3u64 { record(mut w, .Reply(1500)) }
+    assert diagnose(w, g, web) == Cause.Slow
+    record(mut w, .Reply(1499))
+    assert diagnose(w, g, web) == Cause.None
+}
+
+test "intermittent failures age out of the last five checks" {
+    let w = Window {}
+    let g = Window {}
+    for i in 0..2u64 {
+        record(mut w, .Timeout)
+        record(mut w, .Reply(25))
+    }
+    record(mut w, .Reply(20))
+    assert diagnose(w, g, Evidence {}) == Cause.Unstable
+    record(mut w, .Reply(20))
+    assert diagnose(w, g, Evidence {}) == Cause.None
+}
+
+
+test "automatic local comparison is limited to unresolved external failures" {
+    assert !check_hop(false, .Auto, .Reply(120), .Pending)
+    assert !check_hop(false, .Auto, .Pending, .Pending)
+    assert !check_hop(false, .Https, .Timeout, .Pending)
+    assert !check_hop(false, .IcmpOnly, .Timeout, .Pending)
+    assert check_hop(false, .Auto, .Timeout, .Timeout)
+    assert check_hop(false, .Auto, .Error(12029), .Pending)
+    assert check_hop(true, .Https, .Reply(12), .Pending)
+    let w = Window {}
+    record(mut w, .Error(12030))
+    assert diagnose(w, Window {}, Evidence { https: true }) == Cause.Connection
+}
+
+test "saved diagnosis survives recovery and remains with its own episode" {
+    let j = Journal {}
+    for i in 0..3u64 { append_reading(mut j, i, .Timeout, .Timeout) }
+    save_cause(mut j, .Gateway)
+    append_reading(mut j, 4, .Reply(33), .Reply(1))
+    save_cause(mut j, .Recovered)
+    assert j.incidents[0].cause == Cause.Gateway
+    for i in 5..8u64 { append_reading(mut j, i, .Timeout, .Reply(1)) }
+    save_cause(mut j, .Beyond)
+    assert j.incidents[0].cause == Cause.Beyond
+    assert j.incidents[1].cause == Cause.Gateway
+    assert reason(.Beyond, false) != ""
+    assert suggestion(.Beyond, true) != ""
+}
+test "virtual ethernet is not a physical cable or proof of VPN" {
+    assert adapter_name(Adapter { kind: 6 }, true) == "Virtual adapter"
+    assert adapter_name(Adapter { kind: 71, hardware: 1 }, true) == "Wi-Fi"
+    assert adapter_name(Adapter {}, true) == "Unknown adapter"
+}
+
+test "dns errors do not look like instant replies" {
+    assert dns_message(Lookup {}, true) == "Address found in 0 ms"
+    assert dns_message(Lookup { error: 9501 }, true) == "No IPv4 address found"
+    assert dns_message(Lookup { error: 1460 }, true) == "DNS request timed out"
+    assert dns_message(Lookup { error: 5 }, true) == "Lookup failed · 5"
+}
+test "missing signal is distinct from weak zero" {
+    assert wireless_label(Radio { wifi: 3 }, true) == "Wi-Fi connected"
+    assert wireless_label(Radio { wifi: 5 }, true) == "Wi-Fi   ·   0%   ·   Weak"
+    assert wireless_label(Radio { wifi: 5, quality: 40 }, true) == "Wi-Fi   ·   40%   ·   Fair"
+    assert wireless_label(Radio { wifi: 5, quality: 70 }, true) == "Wi-Fi   ·   70%   ·   Strong"
+}
+test "virtual interface and different routes are not proof of VPN" {
+    assert vpn_hint(Adapter { kind: 6 }, false, true, true) == "Possible VPN · Different routes for 1.1.1.1 and 8.8.8.8"
+    assert vpn_hint(Adapter { kind: 6, hardware: 1 }, true, false, true) == "Windows VPN connected · Auto mode adapts to route changes"
+}
+test "single server IPv4 validation" {
+    assert server_ip("127.0.0.1") == 0x0100007f
+    assert ipv4(server_ip("192.0.2.45")) == "192.0.2.45"
+    assert server_ip("1.2.3.4:80") == 0
+    assert server_ip("1.2.3.256") == 0
+    assert server_ip("224.0.0.1") == 0
+    assert server_ip("10.0.0.255") == 0
+    assert server_ip("1..2.34") == 0
+    assert server_ip("01.2.3.4") == 0
+}
+test "process names tolerate missing PID metadata" {
+    assert process_name(AppRow {}) == "—"
+    let r = AppRow { len: 1 }
+    r.name[0] = 65
+    assert process_name(r) == "A"
+}
+test "decimal traffic units preserve small totals and large counters" {
+    assert mb(0, false) == "0"
+    assert mb(9999, true) == "<0.01"
+    assert mb(10000, false) == "0,01"
+    assert mb(1000000, true) == "1.00"
+    assert mb(6006968024, false) == "6006,96"
+}
+test "pending ICMP checks back off within the Windows timeout" {
+    assert poll_delay(0) == std.time.millis(25)
+    assert poll_delay(1) == std.time.millis(50)
+    assert poll_delay(2) == std.time.millis(75)
+    assert poll_delay(3) == std.time.millis(125)
+    assert poll_delay(20) == std.time.millis(125)
+}
+
+test "only a long gap interrupts monitoring" {
+    assert !monitoring_gap(0, 60000)
+    assert !monitoring_gap(100, 90)
+    assert !monitoring_gap(100, 30099)
+    assert monitoring_gap(100, 30100)
+}
+
+test "timeouts across sleep do not combine" {
+    let j = Journal {}
+    append_probe(mut j, 2, .Timeout, .Pending, false)
+    append_probe(mut j, 4, .Timeout, .Pending, false)
+    interrupt_monitoring(mut j)
+    append_probe(mut j, 60, .Timeout, .Pending, false)
+    assert !j.episodes.active
+    assert j.count == 3
+    assert j.episodes.streak == 1
+}
+
+test "sleep preserves the incident without claiming recovery" {
+    let j = Journal {}
+    for i in 0..3u64 { append_probe(mut j, i, .Timeout, .Pending, false) }
+    interrupt_monitoring(mut j)
+    append_probe(mut j, 60, .Reply(3), .Pending, false)
+    assert !j.episodes.recovered
+    assert j.incidents[0].interrupted
+    assert !j.incidents[0].closed
+    assert j.episodes.total == 1
+    for i in 61..64u64 { append_probe(mut j, i, .Timeout, .Pending, false) }
+    assert j.episodes.total == 2
+    assert !j.incidents[0].interrupted
+    assert j.incidents[1].interrupted
+}
+
+test "interrupted CSV has no made-up recovery timestamp in either language" {
+    let item = Incident { start: 5, misses: 3, interrupted: true }
+    assert csv_incident(item, true, true) == "5;;3;Monitoring paused;;"
+    assert csv_incident(item, false, false) == "5;;3;Пауза в проверке;;"
+}
+
+test "quality requires evidence and distinguishes response methods" {
+    assert quality(Stats { received: 4 }, false) == "—"
+    assert quality(Stats { missed: 5 }, false) == "0/100"
+    assert quality(Stats { received: 5, errors: 1 }, true) == "—"
+    assert quality(Stats { received: 5, sum: 500 }, true) == "100/100"
+    assert quality(Stats { received: 5, sum: 500 }, false) == "90/100"
+    assert quality(Stats { received: 4, missed: 1 }, false) == "80/100"
+    assert quality(Stats { received: 5, pairs: 4, delta: 80 }, false) == "90/100"
+}
+test "speed uses decimal megabits and distinguishes absent results" {
+    assert rate_number(0, false) == "—"
+    assert rate_number(10, false) == "<0,1"
+    assert rate_number(12345, false) == "12,3"
+    assert rate_number(9999, true) == "10.0"
+}
+
+test "server group rejects invalid and duplicate peers" {
+    let first = server_ip("127.0.0.1")
+    assert valid_group(first, "", "")
+    assert valid_group(first, "127.0.0.2", "127.0.0.3")
+    assert valid_group(first, "", "127.0.0.2")
+    assert !valid_group(first, "127.0.0.1", "")
+    assert !valid_group(first, "127.0.0.2", "127.0.0.2")
+    assert !valid_group(first, "bad", "")
+    assert !valid_group(0, "", "")
+}
+test "separate peer counters skip pending results" {
+    let peer = Peer { ip: server_ip("127.0.0.1") }
+    observe_peer(mut peer, .Pending)
+    observe_peer(mut peer, .Reply(0))
+    observe_peer(mut peer, .Timeout)
+    assert peer.attempts == 2
+    assert peer.replies == 1
+    assert peer.last == .Timeout
+}
+test "release versions compare numerically" {
+    assert release_name(20014) == "02.14"
+    assert release_name(30001) == "03.01"
+    assert newer_version(ReleaseInfo { nearby: 20009, online: 20014 }) == 0
+    assert newer_version(ReleaseInfo { nearby: 20015, online: 20020 }) == 0
+    assert newer_version(ReleaseInfo { nearby: 20021, online: 20020 }) == 20021
+}
+
+test "catalog matches common aliases and filters by region" {
+    assert game_match(game_words(1), "FoRt")
+    assert game_match(game_words(1), "Форт")
+    assert game_match(game_words(2), "МАЙН")
+    assert game_match(game_words(3), "wow")
+    assert game_match(game_words(4), "diablo 3")
+    assert game_match(game_words(5), "FF14")
+    assert !game_match(game_words(1), "minecraft")
+    assert game_match(game_words(2), "")
+    assert game_endpoint(5, true) != game_endpoint(5, false)
+    assert game_endpoint(3, false) != 0
+}
+
+test "catalog has thirty searchable entries" {
+    for i in 1..31u32 {
+        assert game_title(i).len() > 0
+        assert game_words(i).len() > 0
+    }
+    assert game_match(game_words(13), "cs2")
+    assert game_match(game_words(14), "Дота")
+    assert game_match(game_words(6), "valorant")
+}
+
+test "favorite addresses stay distinct and bounded" {
+    let stars = Favorites {}
+    for i in 1..9u32 { assert change_star(mut stars, i, 1) }
+    assert !change_star(mut stars, 9, 1)
+    assert change_star(mut stars, 1, 1)
+    assert star_index(stars, 1) == 8
+    assert change_star(mut stars, 9, 2)
+    assert stars.ids[0] == 2
+    assert !change_star(mut stars, 0, 0)
+}
+
+test "comparison and provider summary never invent missing times" {
+    let a = Snapshot { time: 202601021539, stats: Stats { received: 5, sum: 100 } }
+    let b = Snapshot { time: 202601021540, stats: Stats { received: 5, sum: 150 } }
+    assert comparable(a,b)
+    assert !comparable(a, Snapshot { site: true, stats: b.stats })
+    assert !comparable(a, Snapshot {})
+    assert mean_ms(Stats { missed: 5 }) == "—"
+    assert mean_ms(a.stats) == "20"
+    assert stamp(a.time) == "02.01.2026  15:39"
+    assert compare_message(a,b,true) == "A was faster by 10 ms on average."
+    assert provider_text(a, Stats {}, false).len() > 100
+}
+
+test "continuous speed requires current session and visible page" {
+    assert rate_due(4, 4, true, 12)
+    assert !rate_due(3, 4, true, 12)
+    assert !rate_due(4, 4, false, 12)
+    assert !rate_due(4, 4, true, 0)
+}
+
+test "failed measurements are distinct from timeouts and empty history" {
+    assert only_errors(Stats { errors: 6 })
+    assert !only_errors(Stats {})
+    assert !only_errors(Stats { errors: 2, missed: 1 })
+    assert !only_errors(Stats { errors: 2, received: 1 })
+}

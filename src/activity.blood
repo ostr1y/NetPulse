@@ -1,0 +1,296 @@
+namespace netpulse
+
+// Four decimal octets in the byte order required by IcmpSendEcho2.
+pub fn server_ip(text: str) -> u32 {
+    if text.len() < 7 || text.len() > 15 { return 0 }
+    let ip: u32 = 0
+    let value: u32 = 0
+    let digits: u32 = 0
+    let part: u32 = 0
+    let weight: u32 = 1
+    for i in 0..text.len() + 1 {
+        if i == text.len() || text.byte(i) == '.' {
+            if digits == 0 || part > 3 { return 0 }
+            if part == 0 && (value == 0 || value >= 224) { return 0 }
+            if part == 3 && value == 255 { return 0 }
+            ip += value * weight
+            part += 1
+            if part < 4 { weight *= 256 }
+            digits = 0
+            value = 0
+        } else {
+            if text.byte(i) < '0' || text.byte(i) > '9' || digits >= 3 || (digits > 0 && value == 0) { return 0 }
+            value = value * 10 + (text.byte(i) - '0').to_u32()
+            if value > 255 { return 0 }
+            digits += 1
+        }
+    }
+    if part == 4 { ip } else { 0u32 }
+}
+
+@derive(Copy)
+@repr(C)
+pub struct AppRow {
+    pub pid: u32 = 0
+    pub tcp: u32 = 0
+    pub udp: u32 = 0
+    pub len: u32 = 0
+    pub name: [u8; 96] = [0; 96]
+    pub rx: u64 = 0
+    pub tx: u64 = 0
+}
+
+pub extern service Apps {
+    fn release() = "np_apps_free";
+    fn start(usage: u32) -> u32 = "np_apps_start";
+    fn poll() -> u32 = "np_apps_poll";
+    fn read(index: u32, mut row: AppRow) -> u32 = "np_apps_read";
+}
+
+pub fn process_name(row: AppRow) -> str {
+    if row.len == 0 || row.len > 96 { return "—" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..row.len.to_u64() { out.push_byte(row.name[i]) }
+    try { out.to_str()? } catch { std.Malformed { .. } => "—" }
+}
+
+pub struct Activity {
+    pub rows: [AppRow; 6] = [AppRow {}; 6]
+    pub offset: u32 = 0
+    pub total: u32 = 0
+    pub busy: bool = false
+    pub partial: bool = false
+}
+
+pub fn app_page(mut a: Activity, start: u32) needs { Apps } {
+    if a.busy { return }
+    a.offset = start
+    for i in 0..6u64 {
+        let row = AppRow {}
+        a.total = Apps.read(start + i.to_u32(), mut row)
+        a.rows[i] = row
+    }
+}
+
+
+pub fn mb(bytes: u64, en: bool) -> str {
+    if bytes == 0 { return "0" }
+    if bytes < 10000 { return if en { "<0.01" } else { "<0,01" } }
+    let whole = bytes / 1000000
+    let cents = bytes % 1000000 / 10000
+    let sep = if en { "." } else { "," }
+    "$whole$sep${cents / 10}${cents % 10}"
+}
+
+
+// The first address owns the session journal. Other targets have independent counters.
+pub struct Peer {
+    pub ip: u32 = 0
+    pub last: Sample = .Pending
+    pub replies: u64 = 0
+    pub attempts: u64 = 0
+}
+
+pub fn observe_peer(mut peer: Peer, result: Sample) {
+    if peer.ip == 0 || result == .Pending { return }
+    peer.last = result
+    peer.attempts += 1
+    if result is .Reply(_) { peer.replies += 1 }
+}
+
+pub fn valid_group(first: u32, second: str, third: str) -> bool {
+    let b = server_ip(second)
+    let c = server_ip(third)
+    first != 0 && (second.len() == 0 || (b != 0 && b != first)) &&
+        (third.len() == 0 || (c != 0 && c != first && c != b))
+}
+
+pub fn peer_status(peer: Peer, en: bool) -> str {
+    let label = match peer.last {
+        .Pending => if en { "Waiting" } else { "Ожидание" }
+        .Timeout => if en { "No reply" } else { "Нет ответа" }
+        .Error(_) => if en { "Check failed" } else { "Ошибка" }
+        .Reply(ms) => if en { "$ms ms" } else { "$ms мс" }
+    }
+    "${ipv4(peer.ip)}     $label     ${peer.replies}/${peer.attempts}"
+}
+
+@repr(C)
+pub struct ReleaseInfo {
+    pub nearby: u32 = 0
+    pub online: u32 = 0
+    pub source: u32 = 0
+}
+
+pub fn release_name(code: u32) -> str {
+    let major = code / 10000
+    let minor = code % 10000
+    let prefix = if major < 10 { "0" } else { "" }
+    let pad = if minor < 10 { "0" } else { "" }
+    "$prefix$major.$pad$minor"
+}
+
+pub fn newer_version(info: ReleaseInfo) -> u32 {
+    let code = if info.online > info.nearby { info.online } else { info.nearby }
+    if code > 20020 { code } else { 0u32 }
+}
+
+
+// ASCII and Russian case folding for the small local game index.
+priv fn folded(value: str, i: u64) -> u32 {
+    let b = value.byte(i).to_u32()
+    if b >= 65 && b <= 90 { return b + 32 }
+    if b == 208 || b == 209 { return 208 }
+    if i > 0 && value.byte(i - 1).to_u32() == 208 && b >= 144 && b <= 175 {
+        return if b < 160 { b + 32 } else { b - 32 }
+    }
+    b
+}
+
+pub fn game_match(words: str, query: str) -> bool {
+    if query.len() == 0 { return true }
+    if query.len() > words.len() { return false }
+    for i in 0..words.len() - query.len() + 1 {
+        let equal = true
+        for j in 0..query.len() {
+            if folded(words, i+j) != folded(query, j) { equal = false }
+        }
+        if equal { return true }
+    }
+    false
+}
+
+pub fn game_title(id: u32) -> str {
+    if id == 6 { return "VALORANT" }
+    if id == 7 { return "World of Tanks" }
+    if id == 8 { return "WoT Blitz" }
+    if id == 9 { return "World of Warships" }
+    if id == 10 { return "World of Warplanes" }
+    if id == 11 { return "RuneScape" }
+    if id == 12 { return "Old School RuneScape" }
+    if id == 13 { return "Counter-Strike 2" }
+    if id == 14 { return "Dota 2" }
+    if id == 15 { return "Team Fortress 2" }
+    if id == 16 { return "League of Legends" }
+    if id == 17 { return "Teamfight Tactics" }
+    if id == 18 { return "Legends of Runeterra" }
+    if id == 19 { return "Overwatch 2" }
+    if id == 20 { return "Diablo IV" }
+    if id == 21 { return "Hearthstone" }
+    if id == 22 { return "StarCraft II" }
+    if id == 23 { return "Guild Wars 2" }
+    if id == 24 { return "EVE Online" }
+    if id == 25 { return "Warframe" }
+    if id == 26 { return "Roblox" }
+    if id == 27 { return "Destiny 2" }
+    if id == 28 { return "PUBG" }
+    if id == 29 { return "Clash Royale" }
+    if id == 30 { return "Brawl Stars" }
+    if id == 1 { return "Fortnite" }
+    if id == 2 { return "Minecraft · Hypixel" }
+    if id == 3 { return "World of Warcraft" }
+    if id == 4 { return "Diablo III" }
+    if id == 5 { return "Final Fantasy XIV" }
+    ""
+}
+
+pub fn game_words(id: u32) -> str {
+    if id == 6 { return "valorant валорант вало" }
+    if id == 7 { return "world of tanks wot танки" }
+    if id == 8 { return "wot blitz world of tanks blitz блиц" }
+    if id == 9 { return "world of warships wows корабли" }
+    if id == 10 { return "world of warplanes wowp самолеты" }
+    if id == 11 { return "runescape rs3 рунскейп" }
+    if id == 12 { return "old school runescape osrs" }
+    if id == 13 { return "counter-strike 2 cs2 кс2 кс 2" }
+    if id == 14 { return "dota 2 dota2 дота" }
+    if id == 15 { return "team fortress 2 tf2 тф2" }
+    if id == 16 { return "league of legends lol лол лига легенд" }
+    if id == 17 { return "teamfight tactics tft тфт" }
+    if id == 18 { return "legends of runeterra lor рунтерра" }
+    if id == 19 { return "overwatch 2 ow2 овервотч" }
+    if id == 20 { return "diablo iv diablo 4 d4 диабло" }
+    if id == 21 { return "hearthstone хартстоун hs" }
+    if id == 22 { return "starcraft ii starcraft 2 sc2 старкрафт" }
+    if id == 23 { return "guild wars 2 gw2 гильд варс" }
+    if id == 24 { return "eve online еве онлайн" }
+    if id == 25 { return "warframe варфрейм" }
+    if id == 26 { return "roblox роблокс" }
+    if id == 27 { return "destiny 2 дестини" }
+    if id == 28 { return "pubg battlegrounds пабг" }
+    if id == 29 { return "clash royale клеш рояль" }
+    if id == 30 { return "brawl stars бравл старс" }
+    if id == 1 { return "fortnite фортнайт фортнит" }
+    if id == 2 { return "minecraft java hypixel майнкрафт хайпиксель" }
+    if id == 3 { return "world of warcraft wow вов варкрафт" }
+    if id == 4 { return "diablo iii diablo 3 d3 диабло" }
+    if id == 5 { return "final fantasy xiv ff14 ffxiv финал фэнтези" }
+    ""
+}
+
+pub fn game_endpoint(id: u32, us: bool) -> u32 {
+    if id == 6 { return server_ip("162.249.72.1") }
+    if id == 3 { return server_ip(if us { "137.221.105.2" } else { "185.60.112.157" }) }
+    if id == 4 { return server_ip(if us { "24.105.30.129" } else { "185.60.112.158" }) }
+    if id == 5 { return server_ip(if us { "204.2.29.122" } else { "80.239.145.101" }) }
+    0
+}
+
+pub fn service_label(id: u32, us: bool) -> str {
+    if id == 6 { return "EU" }
+    if id == 7 { return "EU" }
+    if id == 8 { return "EU" }
+    if id == 9 { return "EU" }
+    if id == 10 { return "EU" }
+    if id == 11 { return "W1" }
+    if id == 12 { return "W301" }
+    if id == 13 { return "Steam API" }
+    if id == 14 { return "Steam API" }
+    if id == 15 { return "Steam API" }
+    if id == 16 { return "Riot ID" }
+    if id == 17 { return "Riot ID" }
+    if id == 18 { return "Riot ID" }
+    if id == 19 { return "Battle.net EU" }
+    if id == 20 { return "Battle.net EU" }
+    if id == 21 { return "Battle.net EU" }
+    if id == 22 { return "Battle.net EU" }
+    if id == 23 { return "API" }
+    if id == 24 { return "Login" }
+    if id == 25 { return "API" }
+    if id == 26 { return "Login" }
+    if id == 27 { return "Bungie API" }
+    if id == 28 { return "API" }
+    if id == 29 { return "API" }
+    if id == 30 { return "API" }
+    if id == 2 { return "Java" }
+    if us { "NA" } else { "EU" }
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Favorites {
+    pub ips: [u32; 8] = [0; 8]
+    pub ids: [u32; 8] = [0; 8]
+}
+
+pub fn star_index(list: Favorites, ip: u32) -> u64 {
+    for i in 0..8u64 {
+        if list.ips[i] == ip { return i }
+    }
+    8
+}
+
+pub fn change_star(mut list: Favorites, ip: u32, id: u32) -> bool {
+    if ip == 0 { return false }
+    let pos = star_index(list, ip)
+    if pos < 8 {
+        list.ips[pos] = 0
+        list.ids[pos] = 0
+    } else {
+        let index = star_index(list, 0)
+        if index == 8 { return false }
+        list.ips[index] = ip
+        list.ids[index] = id
+    }
+    true
+}

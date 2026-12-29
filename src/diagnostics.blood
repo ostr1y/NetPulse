@@ -1,0 +1,56 @@
+namespace netpulse
+
+@derive(Copy)
+pub struct Episodes {
+    pub streak: u64 = 0
+    pub total: u64 = 0
+    pub active: bool = false
+    pub recovered: bool = false
+}
+
+pub fn observe(mut e: Episodes, sample: Sample) {
+    e.recovered = false
+    match sample {
+        .Timeout => {
+            e.streak += 1
+            if e.streak == 3 && !e.active {
+                e.active = true
+                e.total += 1
+            }
+        }
+        .Reply(_) => {
+            e.streak = 0
+            e.recovered = e.active
+            e.active = false
+        }
+        _ => e.streak = 0
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Verdict { Both, OutsideSilent, HopSilent, Silent, Unknown }
+
+pub fn compare_pair(hop: Sample, outside: Sample) -> Verdict {
+    match hop {
+        .Reply(_) => match outside {
+            .Reply(_) => .Both
+            .Timeout => .OutsideSilent
+            _ => .Unknown
+        }
+        .Timeout => match outside {
+            .Reply(_) => .HopSilent
+            .Timeout => .Silent
+            _ => .Unknown
+        }
+        _ => .Unknown
+    }
+}
+
+pub fn ipv4(ip: u32) -> str {
+    "${ip % 256}.${ip / 256 % 256}.${ip / 65536 % 256}.${ip / 16777216}"
+}
+
+pub fn usable_hop(ip: u32) -> bool {
+    let first = ip % 256
+    first > 0 && first < 224 && first != 127 && ip != 0x01010101
+}

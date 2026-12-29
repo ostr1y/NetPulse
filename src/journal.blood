@@ -1,0 +1,76 @@
+namespace netpulse
+
+@derive(Copy)
+pub struct Reading {
+    pub at: u64 = 0
+    pub https: bool = false
+    pub primary: Sample = .Pending
+    pub gateway: Sample = .Pending
+}
+
+@derive(Copy)
+pub struct Incident {
+    pub cause: Cause = .None
+    pub start: u64 = 0
+    pub stop: u64 = 0
+    pub misses: u64 = 0
+    pub closed: bool = false
+    pub interrupted: bool = false
+}
+
+pub struct Journal {
+    pub rows: [Reading; 120] = [Reading {}; 120]
+    pub count: u64 = 0
+    pub incidents: [Incident; 6] = [Incident {}; 6]
+    pub episodes: Episodes = Episodes {}
+}
+
+pub fn monitoring_gap(previous: u64, now: u64) -> bool {
+    previous != 0 && now > previous && now - previous >= 30000
+}
+
+pub fn interrupt_monitoring(mut j: Journal) {
+    if j.episodes.active { j.incidents[0].interrupted = true }
+    let total = j.episodes.total
+    j.episodes = Episodes { total }
+}
+
+pub fn recent(j: Journal, age: u64) -> Reading {
+    if age >= j.count || age >= 120 { return Reading {} }
+    j.rows[(j.count - 1 - age) % 120]
+}
+
+pub fn append_probe(mut j: Journal, at: u64, primary: Sample, gateway: Sample, https: bool) {
+    let slot = j.count % 120
+    j.rows[slot] = Reading { at, primary, gateway, https }
+    j.count += 1
+    let was_active = j.episodes.active
+    observe(mut j.episodes, primary)
+    if j.episodes.recovered {
+        j.incidents[0].closed = true
+        j.incidents[0].stop = at
+    } else if j.episodes.active && !was_active {
+        for i in 0..5u64 {
+            let previous = j.incidents[4 - i]
+            j.incidents[5 - i] = previous
+        }
+        let first = recent(j, 2)
+        j.incidents[0] = Incident { start: first.at, misses: 3 }
+    } else if was_active && primary is .Timeout {
+        j.incidents[0].misses += 1
+    }
+}
+
+pub fn elapsed(seconds: u64) -> str {
+    let minutes = seconds / 60
+    let rest = seconds % 60
+    "$minutes:${rest / 10}${rest % 10}"
+}
+
+
+
+pub fn save_cause(mut j: Journal, cause: Cause) {
+    if j.episodes.active && cause != .None && j.incidents[0].cause == .None {
+        j.incidents[0].cause = cause
+    }
+}

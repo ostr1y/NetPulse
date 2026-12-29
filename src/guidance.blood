@@ -1,0 +1,46 @@
+namespace netpulse
+
+pub fn reason(cause: Cause, en: bool) -> str {
+    match cause {
+        .GameSilent => if en { "The server may block ping." } else { "Игровой сервер может блокировать пинг." }
+        .None => ""
+        .Connection => if en { "The connection to the test site failed or was interrupted." } else { "Связь с проверочным сайтом не установилась или оборвалась." }
+        .Local => if en { "The computer check failed. Internet access is still unknown." } else { "Не удалось проверить сам компьютер. Доступ в интернет неизвестен." }
+        .NoRoute => if en { "Windows could not find a connection to the test server." } else { "Windows не нашла путь к проверочному серверу." }
+        .Denied => if en { "Windows blocked this check." } else { "Windows не разрешила выполнить проверку." }
+        .Secure => if en { "A secure connection to the site could not be established." } else { "Не удалось установить защищённое соединение с сайтом." }
+        .Server => if en { "The site reported an error or limited requests." } else { "Сайт сообщил об ошибке или ограничил число запросов." }
+        .Filtered => if en { "The direct check failed, but the website responded." } else { "Прямая проверка не прошла, но сайт отвечает." }
+        .Gateway => if en { "Neither check got a reply. There may be a local network issue." } else { "Сеть и сервер не ответили. Возможно, проблема в подключении." }
+        .Beyond => if en { "Your network responded. The issue may be on the way to the server." } else { "Ваша сеть ответила. Сбой возможен по пути к серверу." }
+        .Unclear => if en { "The server missed several checks. The cause is still unclear." } else { "Сервер несколько раз не ответил. Причина пока неясна." }
+        .Slow => if en { "Several replies in a row were slow." } else { "Сервер несколько раз подряд отвечал медленно." }
+        .Unstable => if en { "Some checks got no reply. The connection may be unstable." } else { "Часть запросов осталась без ответа. Возможны перебои со связью." }
+        .ProbeError => if en { "The check failed. Connection status is unknown." } else { "Сама проверка завершилась с ошибкой. Состояние связи неизвестно." }
+        .DirectOnly => if en { "The network or server may ignore direct checks." } else { "Сеть или сервер могут не отвечать на прямые запросы." }
+        .Recovered => if en { "The server responded again after several missed replies." } else { "После нескольких пропущенных ответов сервер снова отвечает." }
+    }
+}
+
+pub fn suggestion(cause: Cause, en: bool) -> str {
+    match cause {
+        .GameSilent => if en { "Check the address and try joining the game." } else { "Сверьте адрес и попробуйте войти в игру." }
+        .None => ""
+        .Connection => if en { "Open another site and check Wi-Fi or your network cable." } else { "Откройте другой сайт и проверьте Wi-Fi или сетевой кабель." }
+        .Local => if en { "Choose Internet in Settings and start a check." } else { "В настройках выберите «Интернет» и запустите проверку." }
+        .NoRoute => if en { "Check your Wi-Fi or network cable and your VPN connection." } else { "Проверьте подключение к Wi-Fi или кабель и состояние VPN." }
+        .Denied => if en { "Check whether NetPulse is allowed to access the network." } else { "Проверьте, разрешён ли NetPulse доступ к сети." }
+        .Secure => if en { "Check your computer’s date and time, then try again." } else { "Проверьте дату и время на компьютере и повторите проверку." }
+        .Server => if en { "Try another site. Run the check again in a few minutes." } else { "Откройте другой сайт. Повторите проверку через несколько минут." }
+        .Filtered => if en { "Leave Auto on. No settings need to change." } else { "Оставьте режим «Авто». Менять настройки не нужно." }
+        .Gateway => if en { "Check Wi-Fi or the cable. Try a website on another device." } else { "Проверьте Wi-Fi или кабель. Откройте сайт на другом устройстве." }
+        .Beyond => if en { "Try another site on your PC and phone using the same network." } else { "Откройте другой сайт на компьютере и на телефоне в той же сети." }
+        .Unclear => if en { "Try two other websites and check your network connection." } else { "Откройте пару других сайтов и проверьте подключение к сети." }
+        .Slow => if en { "Pause large downloads and compare response times." } else { "Приостановите большие загрузки и сравните время ответа." }
+        .Unstable => if en { "If you use Wi-Fi, move closer to the router and compare results." } else { "Если вы используете Wi-Fi, подойдите ближе к роутеру." }
+        .ProbeError => if en { "Try again. If the error persists, open Details." } else { "Повторите проверку. Если ошибка осталась, откройте «Подробности»." }
+        .DirectOnly => if en { "Choose Auto in Settings to try a website check." } else { "Выберите «Авто» в настройках, чтобы проверить связь через сайт." }
+        .Recovered => if en { "Keep checking to see if the problem returns." } else { "Оставьте проверку включённой, чтобы заметить повторные перебои." }
+    }
+}
+

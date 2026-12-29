@@ -1,0 +1,116 @@
+namespace netpulse
+
+@derive(Copy, Eq)
+pub enum Sample { Pending, Reply(u32), Timeout, Error(u32) }
+
+pub struct Window {
+    pub points: [Sample; 30] = [.Pending; 30]
+}
+
+pub fn record(mut w: Window, next: Sample) {
+    for i in 0..29u64 {
+        let newer = w.points[i + 1]
+        w.points[i] = newer
+    }
+    w.points[29] = next
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub received: u64 = 0
+    pub missed: u64 = 0
+    pub errors: u64 = 0
+    pub pairs: u64 = 0
+    pub delta: u64 = 0
+    pub sum: u64 = 0
+    pub peak: u32 = 0
+}
+
+pub fn summarize(w: Window) -> Stats {
+    let s = Stats {}
+    let previous: Sample = .Pending
+    for point in w.points {
+        match point {
+            .Reply(ms) => {
+                s.received += 1
+                s.sum += ms.to_u64()
+                if ms > s.peak { s.peak = ms }
+                if previous is .Reply(last) {
+                    s.pairs += 1
+                    let diff = if ms >= last { ms - last } else { last - ms }
+                    s.delta += diff.to_u64()
+                }
+            }
+            .Timeout => s.missed += 1
+            .Error(_) => s.errors += 1
+            .Pending => {}
+        }
+        previous = point
+    }
+    s
+}
+
+pub fn loss(s: Stats) -> str {
+    let sent = s.received + s.missed
+    if sent == 0 { return "—" }
+    let tenths = (s.missed * 1000 + sent / 2) / sent
+    "${tenths / 10}.${tenths % 10} %"
+}
+
+pub fn jitter(s: Stats) -> str {
+    if s.pairs == 0 { return "—" }
+    let tenths = (s.delta * 10 + s.pairs / 2) / s.pairs
+    "${tenths / 10}.${tenths % 10}"
+}
+// Check fast responses promptly. Back off when Windows is still waiting.
+// The reported round trip time comes from Windows, not the polling clock.
+pub fn poll_delay(step: u32) -> std.time.Duration {
+    if step == 0 { return std.time.millis(25) }
+    if step == 1 { return std.time.millis(50) }
+    if step == 2 { return std.time.millis(75) }
+    std.time.millis(125)
+}
+
+@repr(C)
+pub struct Totals {
+    pub replies: u64 = 0
+    pub misses: u64 = 0
+    pub errors: u64 = 0
+    pub days: u64 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Rate {
+    pub down: u32 = 0
+    pub up: u32 = 0
+    pub error: u32 = 0
+}
+
+pub fn rate_number(kbps: u32, en: bool) -> str {
+    if kbps == 0 { return "—" }
+    if kbps < 100 { return if en { "<0.1" } else { "<0,1" } }
+    let tenth = (kbps.to_u64() + 50) / 100
+    if en { "${tenth / 10}.${tenth % 10}" } else { "${tenth / 10},${tenth % 10}" }
+}
+
+pub fn quality(stats: Stats, site: bool) -> str {
+    let count = stats.received + stats.missed
+    if count < 5 || stats.errors > 0 { return "—" }
+    if stats.received == 0 { return "0/100" }
+    let mean = stats.sum / stats.received
+    let limit = if site { 150u64 } else { 50u64 }
+    let delay = if mean > limit { (mean - limit) / 5 } else { 0u64 }
+    let variation = if stats.pairs > 0 { stats.delta / stats.pairs / 2 } else { 0u64 }
+    let penalty = (if delay > 35 { 35u64 } else { delay }) + (if variation > 25 { 25u64 } else { variation })
+    let score = ((100 - penalty) * stats.received + count / 2) / count
+    "$score/100"
+}
+
+pub fn rate_due(id: u64, current: u64, repeating: bool, page: u32) -> bool {
+    repeating && page == 12 && id == current
+}
+
+pub fn only_errors(stats: Stats) -> bool {
+    stats.errors > 0 && stats.received == 0 && stats.missed == 0
+}

@@ -1,0 +1,55 @@
+namespace netpulse
+
+// Compare the selected prefix as well as the adapter. Age and metrics can vary
+// while Windows keeps using the same route.
+@derive(Copy, Eq)
+pub struct PathKey {
+    pub index: u32 = 0
+    pub hop: u32 = 0
+    pub dest: u32 = 0
+    pub mask: u32 = 0
+    pub available: bool = false
+}
+
+pub fn path_key(row: Route, code: u32) -> PathKey {
+    if code != 0 { return PathKey {} }
+    PathKey { index: row.index, hop: row.hop, dest: row.dest, mask: row.mask, available: true }
+}
+
+@derive(Copy)
+pub struct Selection {
+    pub https: bool = false
+    pub retry_at: u64 = 0
+    pub checking: bool = false
+}
+
+pub fn start_icmp(mut choice: Selection, method: Method, now: u64) -> bool {
+    choice.checking = false
+    if !choice.https { return true }
+    if method != .Auto || now < choice.retry_at { return false }
+    choice.checking = true
+    true
+}
+
+// A failed recheck isn't a measurement. Complete that cycle with HTTPS.
+pub fn accept_recheck(mut choice: Selection, sample: Sample, now: u64) -> bool {
+    choice.checking = false
+    if sample is .Reply(_) {
+        choice.https = false
+        choice.retry_at = 0
+        return true
+    }
+    choice.retry_at = now + 10000
+    false
+}
+
+pub fn web_completed(mut choice: Selection, sample: Sample, now: u64) {
+    if sample is .Reply(_) {
+        if !choice.https {
+            choice.https = true
+            choice.retry_at = now + 10000
+        }
+    } else {
+        choice.retry_at = 0
+    }
+}

@@ -1,0 +1,95 @@
+namespace netpulse
+
+@derive(Copy)
+@repr(C)
+pub struct Adapter {
+    pub kind: u32 = 0
+    pub hardware: u32 = 0
+    pub up: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Lookup {
+    pub error: u32 = 0
+    pub ms: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Radio {
+    pub wifi: u32 = 0
+    pub quality: u32 = 0
+    pub vpn: u32 = 0
+    pub preferred: u32 = 0
+}
+
+pub extern service Network {
+    fn game_begin(id: u32) -> i32 = "np_game_begin";
+    fn game_poll() -> u32 = "np_game_poll";
+    fn radio_begin(index: u32) -> u32 = "np_radio_begin";
+    fn radio_poll(mut value: Radio) -> u32 = "np_radio_poll";
+    fn adapter(index: u32, mut result: Adapter) -> u32 = "np_adapter";
+    fn begin() -> u32 = "np_dns_begin";
+    fn poll(mut result: Lookup) -> u32 = "np_dns_result";
+}
+
+pub fn adapter_name(a: Adapter, en: bool) -> str {
+    if a.kind == 0 { return if en { "Unknown adapter" } else { "Тип подключения неизвестен" } }
+    if a.kind == 131 { return if en { "Tunnel" } else { "Туннель" } }
+    if a.kind == 23 { return "PPP" }
+    if a.hardware == 0 { return if en { "Virtual adapter" } else { "Виртуальный адаптер" } }
+    if a.kind == 71 { return "Wi-Fi" }
+    if a.kind == 6 { return "Ethernet" }
+    if a.kind == 243 || a.kind == 244 { return if en { "Mobile network" } else { "Мобильная сеть" } }
+    if en { "Other adapter" } else { "Другой тип подключения" }
+}
+
+pub fn dns_message(value: Lookup, en: bool) -> str {
+    if value.error == 0 {
+        return if en { "Address found in ${value.ms} ms" } else { "Адрес найден за ${value.ms} мс" }
+    }
+    if value.error == 1460 || value.error == 10060 {
+        return if en { "DNS request timed out" } else { "Не дождались ответа DNS" }
+    }
+    if value.error == 9003 || value.error == 9501 {
+        return if en { "No IPv4 address found" } else { "IPv4-адрес не найден" }
+    }
+    if en { "Lookup failed · ${value.error}" } else { "Проверка не удалась · ${value.error}" }
+}
+
+
+pub fn wireless_label(r: Radio, en: bool) -> str {
+    if r.wifi == 0 { return if en { "Checking Wi-Fi…" } else { "Проверяем Wi-Fi…" } }
+    if r.wifi == 1 { return if en { "Wi-Fi disconnected" } else { "Wi-Fi не подключён" } }
+    if r.wifi == 2 { return if en { "No Wi-Fi adapter found" } else { "Wi-Fi адаптер не найден" } }
+    if r.wifi == 3 { return if en { "Wi-Fi connected" } else { "Wi-Fi подключён" } }
+    if r.wifi != 5 { return if en { "Wi-Fi status unavailable" } else { "Нет данных о Wi-Fi" } }
+    let level = if r.quality < 40 { if en { "Weak" } else { "Слабый сигнал" } }
+        else if r.quality < 70 { if en { "Fair" } else { "Средний сигнал" } }
+        else if en { "Strong" } else { "Хороший сигнал" }
+    "Wi-Fi   ·   ${r.quality}%   ·   $level"
+}
+
+pub fn wireless_tip(r: Radio, en: bool) -> str {
+    if r.wifi == 5 && r.quality < 40 {
+        return if en { "Move closer to the router and check the signal again." } else { "Подойдите ближе к роутеру и проверьте сигнал снова." }
+    }
+    if r.wifi == 5 {
+        return if en { "Signal quality measures the local link, not internet speed." } else { "Процент показывает качество связи с точкой доступа." }
+    }
+    if r.wifi == 3 { return if en { "Windows did not report signal quality." } else { "Windows не сообщила уровень сигнала." } }
+    if r.wifi == 1 { return if en { "To use Wi-Fi, select a network in Windows." } else { "Если нужен Wi-Fi, выберите сеть в Windows." } }
+    if en { "You can still check the connection over a cable or VPN." } else { "Проверка интернета доступна и через кабель или VPN." }
+}
+
+pub fn vpn_hint(a: Adapter, confirmed: bool, split: bool, en: bool) -> str {
+    let label = if confirmed { if en { "Windows VPN connected" } else { "VPN Windows подключён" } }
+        else if a.kind == 131 || a.kind == 23 || (a.kind != 0 && a.hardware == 0) {
+            if en { "Possible VPN" } else { "Возможен VPN" }
+        } else if en { "VPN not confirmed" } else { "VPN не подтверждён" }
+    if split {
+        return if en { "$label · Different routes for 1.1.1.1 and 8.8.8.8" } else { "$label · Для 1.1.1.1 и 8.8.8.8 разные адаптеры" }
+    }
+    if en { "$label · Auto mode adapts to route changes" } else { "$label · Режим «Авто» учитывает смену маршрута" }
+}

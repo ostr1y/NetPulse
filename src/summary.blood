@@ -1,0 +1,21 @@
+namespace netpulse
+
+@derive(Copy, Eq)
+pub enum Summary { Ready, Stopped, Waiting, Answered, LocalReply, Recovered, Miss, Repeated, Failed }
+
+pub fn overview(running: bool, local: bool, j: Journal, last: Sample) -> Summary {
+    if !running {
+        if j.count == 0 { return .Ready }
+        return .Stopped
+    }
+    match last {
+        .Pending => .Waiting
+        .Reply(_) => {
+            if local { return .LocalReply }
+            if j.episodes.recovered { return .Recovered }
+            .Answered
+        }
+        .Timeout => if j.episodes.active { .Repeated } else { .Miss }
+        .Error(_) => .Failed
+    }
+}

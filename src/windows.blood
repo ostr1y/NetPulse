@@ -1,0 +1,112 @@
+namespace netpulse
+
+// ICMP_ECHO_REPLY and ICMP_ECHO_REPLY32 have the same first 12 bytes.
+// Reserve 64 bytes, aligned to 8, including space for the payload and errors.
+@derive(Copy)
+@repr(C)
+pub struct ReplyBuffer {
+    address: u32 = 0
+    status: u32 = 0
+    rtt: u32 = 0
+    sizes: u32 = 0
+    a: u64 = 0
+    b: u64 = 0
+    c: u64 = 0
+    d: u64 = 0
+    e: u64 = 0
+    f: u64 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Route {
+    pub dest: u32 = 0
+    pub mask: u32 = 0
+    pub policy: u32 = 0
+    pub hop: u32 = 0
+    pub index: u32 = 0
+    pub kind: u32 = 0
+    pub protocol: u32 = 0
+    pub age: u32 = 0
+    pub asn: u32 = 0
+    pub m1: u32 = 0
+    pub m2: u32 = 0
+    pub m3: u32 = 0
+    pub m4: u32 = 0
+    pub m5: u32 = 0
+}
+
+pub extern service Icmp {
+    fn ticks() -> u64 = "GetTickCount64";
+    fn route(ip: u32, source: u32, mut row: Route) -> u32 = "GetBestRoute";
+    fn open() -> u64 = "IcmpCreateFile";
+    fn send(handle: u64, event: u64, apc: u64, context: u64, ip: u32, @ptr data: [u8], len: u16, options: u64, reply: u64, capacity: u32, timeout: u32) -> u32 = "IcmpSendEcho2";
+    fn event_new(attrs: u64, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW";
+    fn wait(event: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn release(event: u64) -> i32 = "CloseHandle";
+    fn alloc(flags: u32, size: u64) -> u64 = "LocalAlloc";
+    fn free(ptr: u64) -> u64 = "LocalFree";
+    fn parse(ptr: u64, size: u32) -> u32 = "IcmpParseReplies";
+    fn read(mut reply: ReplyBuffer, ptr: u64, size: u64) = "RtlMoveMemory";
+    fn close(handle: u64) -> i32 = "IcmpCloseHandle";
+    fn error() -> u32 = "GetLastError";
+}
+
+pub fn classify(status: u32, ms: u32) -> Sample {
+    if status == 0 { return .Reply(ms) }
+    if status == 11010 { return .Timeout }
+    .Error(status)
+}
+
+// A failed send never represents a 0 ms reply, even if Windows gave no error code.
+pub fn send_failure(code: u32) -> Sample {
+    if code == 0 { return .Error(0) }
+    classify(code, 0)
+}
+
+pub struct Flight {
+    pub handle: u64 = 0
+    pub event: u64 = 0
+    pub buffer: u64 = 0
+}
+
+priv fn finish(mut f: Flight, result: Sample) -> Sample needs { Icmp } {
+    let _ = Icmp.close(f.handle)
+    if f.event != 0 { let _ = Icmp.release(f.event) }
+    if f.buffer != 0 { let _ = Icmp.free(f.buffer) }
+    f = Flight {}
+    result
+}
+
+priv fn completed(mut f: Flight) -> Sample needs { Icmp } {
+    let reply = ReplyBuffer {}
+    Icmp.read(mut reply, f.buffer, 12)
+    finish(mut f, classify(reply.status, reply.rtt))
+}
+
+// Keep the reply at a stable Windows address across UI updates.
+pub fn begin_probe(mut f: Flight, ip: u32) -> Sample needs { Icmp } {
+    let handle = Icmp.open()
+    if handle == std.u64.MAX { return .Error(Icmp.error()) }
+    f.handle = handle
+    f.event = Icmp.event_new(0, 1, 0, 0)
+    if f.event == 0 { return finish(mut f, .Error(Icmp.error())) }
+    f.buffer = Icmp.alloc(64, 64)
+    if f.buffer == 0 { return finish(mut f, .Error(Icmp.error())) }
+    let n = Icmp.send(handle, f.event, 0, 0, ip, b"NP01", 4, 0, f.buffer, 64, 400)
+    if n != 0 { return completed(mut f) }
+    let code = Icmp.error()
+    if code == 997 { return .Pending }
+    finish(mut f, send_failure(code))
+}
+
+pub fn poll_probe(mut f: Flight) -> Sample needs { Icmp } {
+    let status = Icmp.wait(f.event, 0)
+    if status == 258 { return .Pending }
+    if status != 0 { return finish(mut f, .Error(Icmp.error())) }
+    if Icmp.parse(f.buffer, 64) == 0 { return finish(mut f, send_failure(Icmp.error())) }
+    completed(mut f)
+}
+
+
+
